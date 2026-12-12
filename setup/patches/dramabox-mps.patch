@@ -1,0 +1,59 @@
+diff --git a/ltx2/ltx_core/model/audio_vae/vocoder.py b/ltx2/ltx_core/model/audio_vae/vocoder.py
+index f78e3e8..9075cf0 100644
+--- a/ltx2/ltx_core/model/audio_vae/vocoder.py
++++ b/ltx2/ltx_core/model/audio_vae/vocoder.py
+@@ -572,7 +572,11 @@ class VocoderWithBWE(nn.Module):
+         #   model.float(): +324 MB peak VRAM, 149 ms
+         # Tested: both approaches produce bit-identical output.
+ 
+-        with torch.autocast(device_type=mel_spec.device.type, dtype=torch.float32):
++        # mps: autocast(float32) is a no-op off CUDA, so keep this small (~128M) vocoder in fp32 permanently.
++        if mel_spec.device.type != "cuda" and next(self.parameters()).dtype != torch.float32:
++            self.float()
++        with torch.autocast(device_type=mel_spec.device.type, dtype=torch.float32,
++                            enabled=mel_spec.device.type == "cuda"):  # mps: avoid unsupported-dtype warning
+             x = self.vocoder(mel_spec.float())
+             _, _, length_low_rate = x.shape
+             output_length = length_low_rate * self.output_sampling_rate // self.input_sampling_rate
+diff --git a/src/inference_server.py b/src/inference_server.py
+index fbfc7dc..8c67c81 100644
+--- a/src/inference_server.py
++++ b/src/inference_server.py
+@@ -307,7 +307,8 @@ class TTSServer:
+     def generate(self, prompt, voice_ref=None, cfg_scale=2.5, stg_scale=1.5,
+                  duration_multiplier=1.1, seed=42, ref_duration=10.0,
+                  rescale_scale="auto", gen_duration: float = 0.0,
+-                 denoise_ref: bool = True):
++                 denoise_ref: bool = True,
++                 steps: int = 30):  # steps: override Euler step count (harness drafts use 16)
+         """Generate audio. Returns (waveform_path, duration_seconds).
+ 
+         rescale_scale: latent-side CFG std-rescale that prevents clipping at
+@@ -393,7 +394,7 @@ class TTSServer:
+         )
+ 
+         # Sigmas
+-        sigmas = LTX2Scheduler().execute(steps=30, latent=state.latent).to(self.device)
++        sigmas = LTX2Scheduler().execute(steps=int(steps or 30), latent=state.latent).to(self.device)  # steps: was hardcoded 30
+ 
+         # Denoise
+         t0 = time.time()
+@@ -402,7 +403,7 @@ class TTSServer:
+             sigmas=sigmas, video_state=None, audio_state=state,
+             stepper=EulerDiffusionStep(), transformer=x0, denoiser=denoiser,
+         )
+-        logging.info(f"Denoise (30 steps): {time.time()-t0:.2f}s")
++        logging.info(f"Denoise ({steps} steps): {time.time()-t0:.2f}s")  # steps:
+ 
+         # Strip + unpatchify + decode
+         audio_state = audio_tools.clear_conditioning(audio_state)
+@@ -551,7 +552,8 @@ class TTSServer:
+                 wav_cpu = mono_wm_t if wav_cpu.shape[0] == 1 else mono_wm_t.repeat(wav_cpu.shape[0], 1)
+             except Exception as e:
+                 logging.warning(f"Perth watermark skipped ({e})")
+-        torchaudio.save(output, wav_cpu, sr)
++        import soundfile as sf  # mps: torchaudio>=2.9 save needs torchcodec; soundfile avoids it
++        sf.write(output, wav_cpu.T.numpy(), sr)
+         logging.info(f"Saved: {output}")
+         return output
+ 

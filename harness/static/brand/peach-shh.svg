@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 120">
+<defs>
+<linearGradient id="b" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#FAD0B0"/><stop offset=".45" stop-color="#F8A994"/><stop offset=".78" stop-color="#F0524F"/><stop offset="1" stop-color="#DC3F45"/></linearGradient>
+<radialGradient id="bl" cx="38%" cy="40%" r="34%"><stop offset="0" stop-color="#FBDDA8" stop-opacity=".95"/><stop offset="1" stop-color="#FBDDA8" stop-opacity="0"/></radialGradient>
+<radialGradient id="br" cx="78%" cy="36%" r="24%"><stop offset="0" stop-color="#F9D9A6" stop-opacity=".85"/><stop offset="1" stop-color="#F9D9A6" stop-opacity="0"/></radialGradient>
+<linearGradient id="l" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#8CC152"/><stop offset="1" stop-color="#4F8F2F"/></linearGradient>
+<linearGradient id="f" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#FFF6EC"/><stop offset="1" stop-color="#FFD9C7"/></linearGradient>
+</defs>
+<path d="M60 38C54 22 38 15 22 17c1 14 9 25 24 27z" fill="url(#l)" stroke="#4A8A2C" stroke-width="1.5" stroke-linejoin="round"/>
+<path d="M64 38c6-16 22-24 40-22-2 15-11 26-26 28z" fill="url(#l)" stroke="#4A8A2C" stroke-width="1.5" stroke-linejoin="round"/>
+<path d="M62 35C74 24 108 27 108 58c0 28-24 43-46 52z" fill="url(#b)" stroke="#D2796E" stroke-width="2.4" stroke-linejoin="round"/>
+<path d="M62 35C74 24 108 27 108 58c0 28-24 43-46 52z" fill="url(#br)"/>
+<path d="M62 35C50 23 12 27 12 62c0 26 28 41 50 48 16-18 20-52 0-75z" fill="url(#b)" stroke="#D2796E" stroke-width="2.4" stroke-linejoin="round"/>
+<path d="M62 35C50 23 12 27 12 62c0 26 28 41 50 48 16-18 20-52 0-75z" fill="url(#bl)"/>
+<path d="M63 37c17 22 14 54-1 72" fill="none" stroke="#B9645C" stroke-opacity=".55" stroke-width="2.2" stroke-linecap="round"/>
+<rect x="59.5" y="42" width="12" height="56" rx="6" fill="#A8323F" fill-opacity=".3" transform="translate(1.5 1.5) rotate(4 65 70)"/><rect x="59.5" y="42" width="12" height="56" rx="6" fill="url(#f)" stroke="#D9577E" stroke-width="1.2" transform="rotate(4 65 70)"/><path d="M62.3 48.3a3.2 3.2 0 0 1 6.4 0v4h-6.4z" fill="#FFC2D4" transform="rotate(4 65 70)"/>
+</svg>

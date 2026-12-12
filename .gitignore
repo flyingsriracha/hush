@@ -1,0 +1,34 @@
+# Private project material (scripts, client data) never goes in the repo
+Projects/
+
+# Model weights and third-party clones (download them yourself, see README)
+OmniVoice/
+DreamBox/model/
+DreamBox/gemma-3-12b-it/
+DreamBox/repo/
+
+# Runtime data: database, voices, uploads, generated audio, samples
+harness/data/
+harness/outputs/
+Qwen3TTS/samples/
+*.wav
+*.mp3
+*.m4a
+*.mp4
+*.pt
+*.safetensors
+*.db
+*.db-wal
+*.db-shm
+
+# Machine-specific launchers (they hold an absolute path); recreate with the .command files
+*.app/
+
+# Python, logs, OS
+.venv/
+__pycache__/
+*.pyc
+*.log
+.DS_Store
+.claude/
+.env

@@ -1,0 +1,241 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Hush</title>
+<script>try { const t = localStorage.hushTheme; if (["dark", "light", "kawaii"].includes(t)) document.documentElement.dataset.theme = t; } catch {}</script>
+<link rel="icon" id="favicon" href="/brand/peach-shh.svg" type="image/svg+xml">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Geist:wght@300;400;500;600&family=Geist+Mono:wght@400;500&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="https://unpkg.com/@phosphor-icons/web@2.1.1/src/light/style.css">
+<link rel="stylesheet" href="/app.css?v=11">
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<header class="nav" aria-label="Main">
+  <a class="brand" href="#studio" aria-label="Hush, go to Studio">
+    <span class="mark" aria-hidden="true">
+      <svg class="mk mk-dark" viewBox="0 0 24 24" fill="none"><path d="M4 5.5h16a1.5 1.5 0 0 1 1.5 1.5v9a1.5 1.5 0 0 1-1.5 1.5h-8l-4.5 3.5v-3.5H4A1.5 1.5 0 0 1 2.5 16V7A1.5 1.5 0 0 1 4 5.5z" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><path d="M12 15s-3.2-2-3.9-3.9c-.5-1.4.4-2.6 1.7-2.6.9 0 1.6.4 2.2 1.2.6-.8 1.3-1.2 2.2-1.2 1.3 0 2.2 1.2 1.7 2.6C15.200 13 12 15 12 15z" fill="currentColor"/></svg>
+      <svg class="mk mk-light" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M3.5 8v4.5M7 5.5v10M10.5 7v11.5M13.5 7v11.5M17 5.5v10M20.5 8v4.5"/></svg>
+      <svg class="mk mk-kawaii" viewBox="0 0 120 120">
+        <defs>
+          <linearGradient id="b" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#FAD0B0"/><stop offset=".45" stop-color="#F8A994"/><stop offset=".78" stop-color="#F0524F"/><stop offset="1" stop-color="#DC3F45"/></linearGradient>
+          <radialGradient id="bl" cx="38%" cy="40%" r="34%"><stop offset="0" stop-color="#FBDDA8" stop-opacity=".95"/><stop offset="1" stop-color="#FBDDA8" stop-opacity="0"/></radialGradient>
+          <radialGradient id="br" cx="78%" cy="36%" r="24%"><stop offset="0" stop-color="#F9D9A6" stop-opacity=".85"/><stop offset="1" stop-color="#F9D9A6" stop-opacity="0"/></radialGradient>
+          <linearGradient id="l" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#8CC152"/><stop offset="1" stop-color="#4F8F2F"/></linearGradient>
+          <linearGradient id="f" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#FFF6EC"/><stop offset="1" stop-color="#FFD9C7"/></linearGradient>
+        </defs>
+        <g class="pb">
+          <path d="M60 38C54 22 38 15 22 17c1 14 9 25 24 27z" fill="url(#l)" stroke="#4A8A2C" stroke-width="1.5" stroke-linejoin="round"/>
+          <path d="M64 38c6-16 22-24 40-22-2 15-11 26-26 28z" fill="url(#l)" stroke="#4A8A2C" stroke-width="1.5" stroke-linejoin="round"/>
+          <path d="M62 35C74 24 108 27 108 58c0 28-24 43-46 52z" fill="url(#b)" stroke="#D2796E" stroke-width="2.4" stroke-linejoin="round"/>
+          <path d="M62 35C74 24 108 27 108 58c0 28-24 43-46 52z" fill="url(#br)"/>
+          <path d="M62 35C50 23 12 27 12 62c0 26 28 41 50 48 16-18 20-52 0-75z" fill="url(#b)" stroke="#D2796E" stroke-width="2.4" stroke-linejoin="round"/>
+          <path d="M62 35C50 23 12 27 12 62c0 26 28 41 50 48 16-18 20-52 0-75z" fill="url(#bl)"/>
+          <path d="M63 37c17 22 14 54-1 72" fill="none" stroke="#B9645C" stroke-opacity=".55" stroke-width="2.2" stroke-linecap="round"/>
+        </g>
+        <g class="pf"><rect x="59.5" y="42" width="12" height="56" rx="6" fill="#A8323F" fill-opacity=".3" transform="translate(1.5 1.5) rotate(4 65 70)"/><rect x="59.5" y="42" width="12" height="56" rx="6" fill="url(#f)" stroke="#D9577E" stroke-width="1.2" transform="rotate(4 65 70)"/><path d="M62.3 48.3a3.2 3.2 0 0 1 6.4 0v4h-6.4z" fill="#FFC2D4" transform="rotate(4 65 70)"/></g>
+      </svg>
+    </span>
+    <span class="word">Hush</span><span class="tagline" aria-hidden="true">SHH ...</span>
+  </a>
+  <nav class="tabs" aria-label="Sections">
+    <a href="#projects" data-view="projects">Projects</a>
+    <a href="#studio" data-view="studio">Studio</a>
+    <a href="#voices" data-view="voices">Voices</a>
+    <a href="#words" data-view="words">Pronunciation</a>
+    <a href="#settings" data-view="settings">Settings</a>
+  </nav>
+  <div class="nav-tools">
+    <button class="iconbtn" id="paletteBtn" aria-label="Command palette (Cmd K)" title="Search and commands (Cmd K)"><i class="ph-light ph-magnifying-glass"></i></button>
+    <button class="iconbtn" id="quickBtn" data-panel="quick" aria-expanded="false" aria-label="Quick take" title="Quick take"><i class="ph-light ph-lightning"></i></button>
+    <button class="iconbtn" id="historyBtn" data-panel="history" aria-expanded="false" aria-label="History" title="History"><i class="ph-light ph-clock-counter-clockwise"></i></button>
+    <button class="iconbtn badged" id="queueBtn" data-panel="queue" aria-expanded="false" aria-label="Generation queue" title="Queue"><i class="ph-light ph-queue"></i><span class="qcount" id="queueCount" hidden>0</span></button>
+    <button class="iconbtn" id="themeBtn" aria-label="Switch theme" title="Switch theme"><i class="ph-light ph-circle-half"></i></button>
+  </div>
+</header>
+
+<main id="main">
+  <!-- PROJECTS -->
+  <section id="view-projects" class="view" hidden>
+    <header class="page-head">
+      <h1>Projects <i class="ph-light ph-sparkle kawaii-only" aria-hidden="true"></i></h1>
+      <div class="head-actions">
+        <label class="sr" for="projSearch">Search projects</label><input id="projSearch" class="field search" placeholder="Search projects">
+        <button class="btn primary" id="projNew"><i class="ph-light ph-plus"></i>New project</button>
+      </div>
+    </header>
+    <div id="projList" class="plist"></div>
+  </section>
+
+  <!-- STUDIO -->
+  <section id="view-studio" class="view" hidden>
+    <div id="composer" hidden>
+      <header class="page-head"><h1>Start a project <i class="ph-light ph-heart kawaii-only" aria-hidden="true"></i></h1></header>
+      <ol class="steps" aria-label="Guided start">
+        <li class="step-pill" data-step="1"><span>1</span>Paste script</li>
+        <li class="step-pill" data-step="2"><span>2</span>Pick voices</li>
+        <li class="step-pill" data-step="3"><span>3</span>Generate</li>
+      </ol>
+      <div class="guide-grid">
+        <div class="card pad-lg">
+          <label class="h2" for="passage">Paste or upload your script</label>
+          <textarea id="passage" class="field big" rows="10" placeholder="Paste narration, or a dialogue with speaker labels:&#10;ANNA: Hi, I'm Anna.&#10;MAYA: And I'm Maya.&#10;&#10;Lines starting with # become chapters. SRT files keep their timing."></textarea>
+          <div class="row wrap gap">
+            <label class="btn ghost small"><i class="ph-light ph-upload-simple"></i>Upload .txt, .md, .docx, .srt<input id="scriptFile" type="file" accept=".txt,.md,.markdown,.docx,.srt,.vtt,text/plain" hidden></label>
+            <button class="btn ghost small" id="cleanBtn"><i class="ph-light ph-broom"></i>Clean for speech</button>
+            <div class="seg" id="splitMode" role="radiogroup" aria-label="Split by">
+              <button data-v="paragraph" aria-pressed="true">Line</button>
+              <button data-v="blank">Blank line</button>
+              <button data-v="sentence">Sentence</button>
+            </div>
+          </div>
+          <p class="hint" id="splitInfo"></p>
+        </div>
+        <div class="card pad-lg">
+          <h2 id="voiceStepTitle">Pick a voice</h2>
+          <div id="speakerSetup"></div>
+          <div class="row wrap gap" style="margin-top:22px">
+            <button class="btn primary" id="doSplitGen"><i class="ph-light ph-play"></i><span>Create and generate</span></button>
+            <button class="btn ghost" id="doSplit">Create lines only</button>
+          </div>
+          <p class="hint">Engine: Qwen3 (change per line later). Saved as a project you can reopen.</p>
+          <div class="quick-inline">
+            <h3>Just need one line?</h3>
+            <button class="btn ghost small" data-open="quick"><i class="ph-light ph-lightning"></i>Quick take</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div id="studio" hidden>
+      <header class="studio-head">
+        <input id="projName" class="title-input" aria-label="Project name" placeholder="Untitled project">
+        <div class="head-actions">
+          <button class="btn primary" id="genAll"><i class="ph-light ph-play"></i>Generate</button>
+          <button class="btn ghost" id="genStale" hidden><i class="ph-light ph-arrows-clockwise"></i><span>Regenerate stale</span></button>
+          <button class="btn ghost" id="fitAll"><i class="ph-light ph-arrows-in-line-horizontal"></i>Fit all</button>
+          <button class="iconbtn" id="undoBtn" disabled aria-label="Nothing to undo" title="Nothing to undo"><i class="ph-light ph-arrow-u-up-left"></i></button>
+          <div class="menu-wrap">
+            <button class="btn ghost" id="expBtn" aria-haspopup="true" aria-expanded="false"><i class="ph-light ph-export"></i>Export</button>
+            <div class="menu" id="expMenu" role="menu" hidden></div>
+          </div>
+          <button class="btn ghost" id="videoBtn" aria-pressed="false"><i class="ph-light ph-film-strip"></i>Video</button>
+          <div class="menu-wrap">
+            <button class="iconbtn" id="moreBtn" aria-label="More project actions" aria-haspopup="true" aria-expanded="false"><i class="ph-light ph-dots-three"></i></button>
+            <div class="menu" id="moreMenu" role="menu" hidden>
+              <button role="menuitem" data-act="settings"><i class="ph-light ph-sliders-horizontal"></i>Project settings</button>
+              <button role="menuitem" data-act="direct"><i class="ph-light ph-sparkle"></i>Direct all with AI</button>
+              <button role="menuitem" data-act="resplit"><i class="ph-light ph-scissors"></i>Replace script</button>
+              <button role="menuitem" data-act="new"><i class="ph-light ph-plus"></i>New project</button>
+              <button role="menuitem" data-act="delete" class="danger"><i class="ph-light ph-trash"></i>Delete project</button>
+            </div>
+          </div>
+        </div>
+      </header>
+      <details class="pnotes"><summary><i class="ph-light ph-caret-right"></i><span id="notesSum">Notes</span></summary><label class="sr" for="projNotes">Project notes</label><textarea id="projNotes" class="field" rows="3" maxlength="5000" placeholder="Notes for this project: brief, client, delivery, to do"></textarea><p class="hint" id="notesCount" aria-live="polite"></p></details>
+      <div id="speakerMap" class="speaker-map" hidden></div>
+      <div id="videoPanel" class="video-panel card" hidden></div>
+      <div class="studio-grid">
+        <div class="lines-col">
+          <div id="bulkBar" class="bulk-bar" role="toolbar" aria-label="Selected lines" hidden></div>
+          <ol id="lineList" class="lines" aria-label="Script lines"></ol>
+          <button class="btn ghost small add-line" id="addClip"><i class="ph-light ph-plus"></i>Add line</button>
+        </div>
+        <aside class="inspector card" aria-label="Line inspector"><div id="inspector"></div></aside>
+      </div>
+    </div>
+  </section>
+
+  <!-- VOICES -->
+  <section id="view-voices" class="view" hidden>
+    <div id="voicesHome">
+      <header class="page-head">
+        <h1>Voices <i class="ph-light ph-sparkle kawaii-only" aria-hidden="true"></i></h1>
+        <div class="head-actions">
+          <div class="seg" id="voiceFilter" role="radiogroup" aria-label="Filter voices">
+            <button data-v="all" aria-pressed="true">All</button><button data-v="female">Female</button><button data-v="male">Male</button>
+          </div>
+          <a class="btn primary" href="#voices/create"><i class="ph-light ph-plus"></i>Create voice</a>
+        </div>
+      </header>
+      <div id="voiceBar" class="voice-bar"></div>
+      <div id="voiceGrid" class="vgrid"></div>
+    </div>
+    <div id="voicesCreate" hidden>
+      <header class="page-head">
+        <div><a class="btn ghost small" href="#voices"><i class="ph-light ph-arrow-left"></i>Voices</a><h1>Create a voice</h1></div>
+        <div class="seg" id="createMode" role="radiogroup" aria-label="Create method">
+          <button data-v="describe" aria-pressed="true">Designer</button><button data-v="attributes">Attributes</button><button data-v="upload">Upload or record</button>
+        </div>
+      </header>
+      <div class="create-grid">
+        <div class="card pad-lg" id="createLeft"></div>
+        <div class="card pad-lg" id="createRight"></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- PRONUNCIATION -->
+  <section id="view-words" class="view" hidden>
+    <header class="page-head">
+      <h1>Pronunciation</h1>
+      <div class="head-actions">
+        <label class="btn ghost"><i class="ph-light ph-upload-simple"></i>Import PLS or CSV<input type="file" id="lexImport" accept=".pls,.xml,.csv,text/csv,application/pls+xml" hidden></label>
+        <a class="btn ghost" href="/api/lexicon/export?fmt=pls" download><i class="ph-light ph-download-simple"></i>PLS</a>
+        <a class="btn ghost" href="/api/lexicon/export?fmt=csv" download><i class="ph-light ph-download-simple"></i>CSV</a>
+        <button class="btn primary" id="teachBtn"><i class="ph-light ph-microphone"></i>Teach a word</button></div>
+    </header>
+    <p class="lead">Taught words are respelled for the engine before every generation. The line text never changes. A respelling steers the model but is not guaranteed on every take, so use the pronunciation check on a take when it matters. In a line, <code>[[WORD|say it like this]]</code> overrides the dictionary once.</p>
+    <div id="wordList" class="wlist"></div>
+  </section>
+
+  <!-- SETTINGS -->
+  <section id="view-settings" class="view" hidden>
+    <header class="page-head"><h1>Settings</h1></header>
+    <div class="settings" id="settingsGrid"></div>
+  </section>
+</main>
+
+<div id="scrim" class="scrim" hidden></div>
+<aside id="panel-queue" class="panel" aria-label="Generation queue" hidden><div class="panel-body" id="queueBody"></div></aside>
+<aside id="panel-history" class="panel" aria-label="History" hidden>
+  <div class="panel-body">
+    <div class="panel-head"><h2>History</h2><button class="iconbtn close" data-close aria-label="Close history"><i class="ph-light ph-x"></i></button></div>
+    <div class="row gap wrap"><label class="sr" for="histSearch">Search history</label><input id="histSearch" class="field search" placeholder="Search text">
+      <div class="seg" id="histKind" role="radiogroup" aria-label="Filter"><button data-v="all" aria-pressed="true">All</button><button data-v="studio">Studio</button><button data-v="quick">Quick</button></div></div>
+    <ol id="histList" class="hlist"></ol>
+  </div>
+</aside>
+<aside id="panel-quick" class="panel" aria-label="Quick take" hidden>
+  <div class="panel-body">
+    <div class="panel-head"><h2>Quick take</h2><button class="iconbtn close" data-close aria-label="Close quick take"><i class="ph-light ph-x"></i></button></div>
+    <label class="sr" for="quickText">Text</label>
+    <textarea id="quickText" class="field" rows="4" placeholder="Type a line, then Cmd Enter."></textarea>
+    <div class="row gap wrap" style="margin-top:10px"><div id="quickVoice" class="grow"></div><button class="btn primary" id="quickGo"><i class="ph-light ph-play"></i>Generate</button></div>
+    <details class="adv"><summary><i class="ph-light ph-caret-right"></i>Engine and delivery</summary><div id="quickInspector"></div></details>
+    <ol id="quickResults" class="hlist"></ol>
+  </div>
+</aside>
+<dialog id="modal" class="modal"><div class="modal-body" id="modalBody"></div></dialog>
+<dialog id="palette" class="palette" aria-label="Command palette">
+  <div class="pal-in"><i class="ph-light ph-magnifying-glass"></i><input id="palInput" placeholder="Search actions, projects, voices, words" aria-label="Search" autocomplete="off" role="combobox" aria-controls="palList" aria-expanded="true"></div>
+  <ul id="palList" class="pal-list" role="listbox"></ul>
+  <p class="pal-foot"><kbd>Enter</kbd> run <kbd>Up</kbd><kbd>Down</kbd> move <kbd>?</kbd> shortcuts</p>
+</dialog>
+<div id="jobmon" class="jm" data-state="pill" hidden>
+  <button class="jm-pill" type="button" aria-expanded="false" aria-controls="jmCard" aria-label="Job monitor"></button>
+  <section class="jm-card" id="jmCard" aria-label="Job monitor" tabindex="-1">
+    <header class="jm-head"><i class="ph-light ph-dots-six-vertical jm-grip" aria-hidden="true"></i><h2 class="jm-title">Jobs</h2>
+      <button class="iconbtn" data-m="hide" type="button" aria-label="Hide job monitor" title="Hide. The Queue button or Cmd K brings it back"><i class="ph-light ph-eye-slash"></i></button>
+      <button class="iconbtn" data-m="collapse" type="button" aria-label="Collapse job monitor" title="Collapse (Esc)"><i class="ph-light ph-caret-down"></i></button></header>
+    <ol class="jm-list" aria-label="Jobs"></ol>
+    <footer class="jm-foot"><label class="check small"><input type="checkbox" class="jm-nopop"> Don't pop up</label><button class="linkbtn" data-m="full" type="button">Open full queue</button></footer>
+  </section>
+</div>
+<div id="toasts" class="toasts" role="status" aria-live="polite"></div>
+<script src="/app.js?v=11"></script>
+</body>
+</html>
