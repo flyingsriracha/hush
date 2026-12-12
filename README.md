@@ -130,3 +130,8 @@ not expose its ports to a network.
 Built on [OmniVoice](https://github.com/k2-fsa/OmniVoice), [DramaBox](https://github.com/resemble-ai/DramaBox),
 [Qwen3-TTS](https://github.com/QwenLM/Qwen3-TTS) via [mlx-audio](https://github.com/Blaizzy/mlx-audio), Gemma and
 Whisper. Some features were inspired by [Voicebox](https://github.com/jamiepine/voicebox) (MIT); no code was copied.
+
+## License
+
+The Hush code is released under the [MIT License](LICENSE). The models it drives are not part of this repository
+and keep their own licenses (see Model licenses above).
