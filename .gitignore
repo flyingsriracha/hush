@@ -32,3 +32,9 @@ __pycache__/
 .DS_Store
 .claude/
 .env
+
+# ACE-Step music model (third-party clone, weights, outputs)
+ACEStep/
+
+# Seed-VC voice conversion test (third-party clone, GPL-3.0, kept out of this repo)
+SeedVC/
