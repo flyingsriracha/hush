@@ -1,36 +1,25 @@
 """Self-check (no models) for the job monitor: step progress is monotonic and ends at 1, a failing job keeps a short
-`error` + the traceback in `error_detail` + its log lines, the log is capped, /api/jobs/{id}/log shape, the jobs
-migration is idempotent (backup first), recent is capped at 50, single renders estimate progress <= 0.95.
+`error` + the traceback in `error_detail` + its log lines, the log is capped, /api/jobs/{id}/log shape, a fresh
+data dir gets the full schema, recent is capped at 50, single renders estimate progress <= 0.95.
 Everything runs on a temp DB + temp data dir. Run with .venv/bin/python scripts/check_monitor.py"""
-import sqlite3
+import os
 import sys
 import tempfile
 import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+T0 = Path(tempfile.mkdtemp())  # before `import server`: importing it opens (and migrates) the data dir
+os.environ["HUSH_DATA_DIR"], os.environ["HUSH_OUTPUTS_DIR"] = str(T0 / "data"), str(T0 / "outputs")
 import server as S  # noqa: E402
 
-T = Path(tempfile.mkdtemp())
-S.DATA, S.DB_PATH = T, T / "t.db"
 
-# --- 1. migration: an old jobs table gains progress/log/error_detail once, after a backup; a second run is a no-op
-c = sqlite3.connect(S.DB_PATH)
-c.executescript("""CREATE TABLE takes(n INTEGER PRIMARY KEY, kind TEXT NOT NULL, project_id TEXT, clip_id TEXT, id TEXT NOT NULL,
-  file TEXT NOT NULL, created REAL, data TEXT, fp TEXT, UNIQUE(project_id, id));
-CREATE TABLE jobs(id TEXT PRIMARY KEY, kind TEXT, label TEXT, status TEXT, pos REAL, engine TEXT,
-  args TEXT, meta TEXT, result TEXT, error TEXT, phase TEXT, created REAL, started REAL, finished REAL);
-INSERT INTO jobs(id, kind, status, created) VALUES('zzmonold0001', 'x', 'done', 1);""")
-c.commit()
-c.close()
+# --- 1. a fresh data dir gets the full schema (no migrations any more), and init_db is idempotent
+cols = lambda t: {r[1] for r in S.dbq(f"PRAGMA table_info({t})")}
+assert {"progress", "log", "error_detail"} <= cols("jobs") and "fp" in cols("takes")
+S.dbx("INSERT INTO jobs(id, kind, status, created) VALUES('zzmonold0001', 'x', 'done', 1)")
 S.init_db()
-cols = [r[1] for r in S.dbq("PRAGMA table_info(jobs)")]
-assert {"progress", "log", "error_detail"} <= set(cols), cols
-assert len(list((T / "backups").glob("studio-*.db"))) == 1
-time.sleep(1.1)  # a second backup would get a new timestamped name
-S.init_db()
-assert [r[1] for r in S.dbq("PRAGMA table_info(jobs)")] == cols and len(list((T / "backups").glob("*.db"))) == 1
-assert S.get_job("zzmonold0001")["status"] == "done"   # old rows survive
+assert S.get_job("zzmonold0001")["status"] == "done"   # rows survive a second init
 
 # --- 2. step job: progress strictly rises while it runs and ends at exactly 1
 seen = []

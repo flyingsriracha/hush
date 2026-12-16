@@ -1,10 +1,13 @@
 """Self-check (no models): lexicon replacement rules, lexicon-aware WER, queue persistence, Finish slider -> ffmpeg chain.
 Run with .venv/bin/python scripts/check_lexicon.py"""
+import os
 import sys
 import tempfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+T0 = Path(tempfile.mkdtemp())  # before `import server`: importing it opens (and migrates) the data dir
+os.environ["HUSH_DATA_DIR"], os.environ["HUSH_OUTPUTS_DIR"] = str(T0 / "data"), str(T0 / "outputs")
 import server as S  # noqa: E402
 
 ETAS = {"word": "ETAS", "case_sensitive": True, "spoken": {"qwen3": "EE-tahs", "omnivoice": "[IY1 T AA0 S]"}}
@@ -76,4 +79,11 @@ S.dbx("UPDATE jobs SET status='done' WHERE id=?", (a["id"],))
 assert S.next_job() == b["id"]
 S.cancel(d["id"])
 assert S.get_job(d["id"])["status"] == "cancelled"
+
+# overlapping entries: the longer one wins; a disabled entry, read through the real lexicon table, is not applied
+OV = [ETAS, {"word": "ETAS cloud", "case_sensitive": True, "spoken": {"qwen3": "EE-tahs klowd"}}]
+assert S.apply_lexicon("ETAS cloud and ETAS", "qwen3", OV) == ("EE-tahs klowd and EE-tahs", ["ETAS", "ETAS cloud"])
+S.put_lex({"id": "zz-off", "word": "ZORP", "enabled": False, "spoken": {"qwen3": "zee-orp"}})
+S.put_lex({"id": "zz-on", "word": "ETAS", "spoken": {"qwen3": "EE-tahs"}})
+assert S.apply_lexicon("ZORP at ETAS", "qwen3") == ("ZORP at EE-tahs", ["ETAS"])
 print("lexicon + queue + slider checks ok")

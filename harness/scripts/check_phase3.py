@@ -5,6 +5,7 @@ mirror markup, export gap_ms cache key, [emotion: ...] never spoken, PLS/CSV rou
 plus the review fixes (f): preview lock race, soft-deleted takes (project, history, import, undo, restore), history
 staleness per project language, draft stale, lexicon scope/merge, pitch clamp, mirror on marked-up lines, trim floor.
 Everything runs on a temp DB + temp data dirs. Run with .venv/bin/python scripts/check_phase3.py"""
+import os
 import sys
 import tempfile
 from pathlib import Path
@@ -12,6 +13,8 @@ from pathlib import Path
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+T0 = Path(tempfile.mkdtemp())  # before `import server`: importing it opens (and migrates) the data dir
+os.environ["HUSH_DATA_DIR"], os.environ["HUSH_OUTPUTS_DIR"] = str(T0 / "data"), str(T0 / "outputs")
 import server as S  # noqa: E402
 from fastapi import HTTPException  # noqa: E402
 
@@ -112,8 +115,8 @@ assert S.script_prefix("One two three four five", "one two three", "en") == "One
 # --- 4. language + Chinese CER
 assert S.detect_lang("进来，把门关上。") == "zh" and S.detect_lang("Close the door.") == "en"
 assert S.detect_lang("我们用 ASCMO 做标定") == "zh" and S.detect_lang("Say 你好 to the team today please") == "en"
-assert S.wer_l("进来把门关上", "进来把门关了", None, "zh") == 0.167   # character level
-assert S.wer_l("进来，把门关上。", "进来把门关上", None, "zh") == 0                  # punctuation ignored
+assert S.wer("进来把门关上", "进来把门关了", None, "zh") == 0.167   # character level
+assert S.wer("进来，把门关上。", "进来把门关上", None, "zh") == 0                  # punctuation ignored
 assert S.units("你好 ASCMO 世界", "zh") == ["你", "好", "ascmo", "世", "界"] or len(S.units("你好 ASCMO 世界", "zh")) == 5
 assert S.clip_fp({"text": "x", "engine": "qwen3"}, [], False, lang="en") == S.clip_fp({"text": "x", "engine": "qwen3"}, [], False)  # en keeps old fps
 assert S.clip_fp({"text": "x", "engine": "qwen3"}, [], False, lang="zh") != S.clip_fp({"text": "x", "engine": "qwen3"}, [], False)

@@ -8,7 +8,7 @@ POST /load and /unload take an optional {"model": "design"|"clone"}; no body = b
 import gc
 import logging
 import os
-import re
+import sys
 import threading
 import time
 from pathlib import Path
@@ -19,44 +19,18 @@ import soundfile as sf
 import uvicorn
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
-from starlette.middleware.trustedhost import TrustedHostMiddleware
+
+sys.path.append(str(Path(__file__).resolve().parent.parent))  # repo root: worker_guard
+from worker_guard import allowed_path, guard
 
 MODELS = {
     "design": os.environ.get("QWEN3_DESIGN_MODEL", "mlx-community/Qwen3-TTS-12Hz-1.7B-VoiceDesign-bf16"),
     "clone": os.environ.get("QWEN3_CLONE_MODEL", "mlx-community/Qwen3-TTS-12Hz-1.7B-Base-bf16"),
 }
 WHISPER = os.environ.get("QWEN3_WHISPER_MODEL", "mlx-community/whisper-large-v3-turbo")
-CHUNK_CHARS = int(os.environ.get("QWEN3_CHUNK_CHARS", "0"))  # 0 = no chunking (see README for the 90 s test)
-GAP_S = 0.15
 
 
-TTS = Path(__file__).resolve().parent.parent
-ALLOWED_ROOTS = [Path(p).resolve() for p in os.environ.get("VS_ALLOWED_ROOTS", os.pathsep.join(map(str, (
-    TTS / "harness" / "data", TTS / "harness" / "outputs", TTS / "DreamBox" / "repo" / "assets",
-    TTS / "Qwen3TTS" / "samples")))).split(os.pathsep) if p]
-
-
-def allowed_path(p, wav=False):
-    """Resolve p; 400 unless it lies under ALLOWED_ROOTS (and ends in .wav when wav=True)."""
-    try:
-        r = Path(p).resolve()
-    except (ValueError, OSError):  # NUL bytes etc.
-        raise HTTPException(400, "path not allowed")
-    if not any(r.is_relative_to(root) for root in ALLOWED_ROOTS) or (wav and r.suffix.lower() != ".wav"):
-        raise HTTPException(400, f"path not allowed: {p}")
-    return str(r)
-
-app = FastAPI()
-app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost"])  # DNS rebinding
-
-
-@app.middleware("http")
-async def no_browsers(request, call_next):
-    # Only the harness (server-side, no Origin header) may call workers; browsers always send Origin on POST.
-    if request.headers.get("origin") is not None:
-        from fastapi.responses import JSONResponse
-        return JSONResponse({"detail": "browser requests not allowed"}, status_code=403)
-    return await call_next(request)
+app = guard(FastAPI())
 _models = {}
 _state = {"state": "idle", "error": None}
 _lock = threading.Lock()  # ponytail: one global lock, generations are GPU-bound anyway
@@ -81,20 +55,6 @@ def _get(kind):
     return _models[kind]
 
 
-def chunks(text, n):
-    """Split on sentence boundaries into pieces of at most ~n chars (a lone long sentence stays whole)."""
-    if not n or len(text) <= n:
-        return [text]
-    out, cur = [], ""
-    for s in re.split(r"(?<=[.!?…])\s+", text.strip()):
-        if cur and len(cur) + 1 + len(s) > n:
-            out.append(cur)
-            cur = s
-        else:
-            cur = f"{cur} {s}".strip()
-    return out + [cur] if cur else out
-
-
 class Sampling(BaseModel):
     output_path: str
     seed: int | None = None
@@ -102,7 +62,7 @@ class Sampling(BaseModel):
     top_k: int | None = None  # 50
     top_p: float | None = None  # 1.0
     repetition_penalty: float | None = None  # 1.05 (clone forces >= 1.5 inside mlx-audio)
-    max_tokens: int | None = None  # 8192 per chunk (12 tokens = 1 s)
+    max_tokens: int | None = None  # 8192 (12 tokens = 1 s)
 
 
 class DesignRequest(Sampling):
@@ -119,27 +79,23 @@ class CloneRequest(Sampling):
 
 
 def _run(kind, req, call):
-    req.output_path = allowed_path(req.output_path, wav=True)
     if not req.text.strip():
         raise HTTPException(500, "text is empty")
     kw = {k: getattr(req, k) for k in ("temperature", "top_k", "top_p", "repetition_penalty", "max_tokens")
           if getattr(req, k) is not None}
     try:
         with _lock:
-            m = _get(kind)
-            if req.seed is not None:
-                mx.random.seed(int(req.seed))
-            t0 = time.time()
-            parts, sr = [], 24000
-            for i, piece in enumerate(chunks(req.text.strip(), CHUNK_CHARS)):
-                rs = list(call(m, piece, kw))
+            try:
+                m = _get(kind)
+                if req.seed is not None:
+                    mx.random.seed(int(req.seed))
+                t0 = time.time()
+                rs = list(call(m, req.text.strip(), kw))
                 sr = rs[0].sample_rate
-                if i:
-                    parts.append(np.zeros(int(sr * GAP_S), dtype=np.float32))
-                parts += [np.asarray(r.audio, dtype=np.float32) for r in rs]
-            audio = np.concatenate(parts)
-            elapsed = time.time() - t0
-            mx.clear_cache()
+                audio = np.concatenate([np.asarray(r.audio, dtype=np.float32) for r in rs])
+                elapsed = time.time() - t0
+            finally:
+                mx.clear_cache()  # also after a failed generation
         os.makedirs(os.path.dirname(req.output_path), exist_ok=True)
         sf.write(req.output_path, audio, sr, subtype="PCM_16")
         return {"output_path": req.output_path, "duration": len(audio) / sr, "elapsed": elapsed, "sample_rate": sr}
@@ -220,6 +176,7 @@ def post_transcribe(req: TranscribeRequest):
 def post_design(req: DesignRequest):
     if not req.instruct.strip():
         raise HTTPException(500, "instruct (voice description) is empty")
+    req.output_path = allowed_path(req.output_path, wav=True)
     return _run("design", req, lambda m, t, kw: m.generate_voice_design(
         text=t, language=req.language, instruct=req.instruct.strip(), **kw))
 
@@ -238,6 +195,5 @@ def post_clone(req: CloneRequest):
 
 
 if __name__ == "__main__":
-    assert chunks("A b. C d! E f?", 6) == ["A b.", "C d!", "E f?"] and chunks("short", 0) == ["short"]
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
     uvicorn.run(app, host="127.0.0.1", port=int(os.environ.get("QWEN3_PORT", "7863")))

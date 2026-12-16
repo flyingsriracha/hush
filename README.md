@@ -24,6 +24,7 @@ Feature details, script markup and the API are in [harness/README.md](harness/RE
 - Python 3.14
 - `ffmpeg` and `ffprobe` on your PATH
 - [`uv`](https://docs.astral.sh/uv/) (or plain `venv` + `pip`)
+- The Hugging Face CLI `hf` for model downloads: `uv tool install huggingface_hub`
 - About 45 GB of disk for all models. Qwen3-TTS alone is enough to start.
 
 ## Models
@@ -69,6 +70,7 @@ Hush/
     repo/             clone of k2-fsa/OmniVoice          (you add this)
     model/            k2-fsa/OmniVoice weights           (you add this)
   setup/              pinned package lists and the DramaBox patch
+  worker_guard.py     request guards shared by both workers (path allow-list, Host and Origin checks)
   Hush.command        start (double-click)
   Stop Hush.command   stop
 ```
@@ -90,6 +92,7 @@ uv pip install --python Qwen3TTS/.venv/bin/python -r setup/requirements-qwen3tts
 
 # 3. Optional: DramaBox and the AI director
 git clone https://github.com/resemble-ai/DramaBox DreamBox/repo
+git -C DreamBox/repo checkout b612085
 git -C DreamBox/repo apply ../../setup/patches/dramabox-mps.patch
 hf download ResembleAI/Dramabox --local-dir DreamBox/model
 hf download unsloth/gemma-3-12b-it --local-dir DreamBox/gemma-3-12b-it
@@ -98,7 +101,7 @@ uv pip install --python DreamBox/.venv/bin/python -r setup/requirements-dreambox
 ```
 
 The patch makes DramaBox run on the Mac GPU (MPS) and adds a step-count override. It was made against DramaBox
-commit `b612085`.
+commit `b612085`, which the checkout above pins.
 
 ## Run
 
@@ -117,8 +120,12 @@ lives in `harness/data/` and `harness/outputs/`, which are not tracked by git.
 ## Checks
 
 ```bash
-cd harness && for s in scripts/check_*.py; do .venv/bin/python "$s"; done
+cd harness && for s in scripts/check_*.py; do .venv/bin/python "$s" || echo "FAILED: $s"; done
 ```
+
+`check_security.py` probes live servers: start Hush first (it starts the Qwen3-TTS worker). It also probes the
+DramaBox worker when one is listening on port 7862. `HUSH_URL`, `QWEN3_URL` and `DRAMABOX_URL` point it at other
+addresses.
 
 ## Security
 

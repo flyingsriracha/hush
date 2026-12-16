@@ -21,7 +21,6 @@ huggingface-hub==0.36.2
 idna==3.21
 jinja2==3.1.6
 joblib==1.6.0
-kernels==0.19.1
 lazy-loader==0.6
 librosa==1.0.1
 llvmlite==0.50.0

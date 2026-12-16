@@ -179,9 +179,6 @@ input[type=range] { width: 100%; }
 .cat-2 { color: var(--text); background: var(--c2-soft); border-color: var(--c2); }
 .cat-3 { color: var(--text); background: var(--c3-soft); border-color: var(--c3); }
 .cat-4 { color: var(--text); background: var(--c4-soft); border-color: var(--c4); }
-.eng-qwen3 { box-shadow: inset 3px 0 0 var(--c1); }
-.eng-dramabox { box-shadow: inset 3px 0 0 var(--c2); }
-.eng-omnivoice { box-shadow: inset 3px 0 0 var(--c3); }
 .dot { width: 9px; height: 9px; border-radius: 50%; display: inline-block; flex: none; }
 .dot.ok, .dot.fits { background: var(--ok); }
 .dot.busy, .dot.tight { background: var(--warn); }
@@ -437,7 +434,6 @@ table.diff td { padding: 6px 8px; border-top: 1px solid var(--line); }
 
 /* skeletons */
 .skel { border-radius: var(--r-card); background: var(--raised); border: 1px solid var(--line); animation: skel 1.2s ease-in-out infinite; }
-.skel.line-skel { height: 64px; border-radius: 0; border: 0; border-top: 1px solid var(--line); }
 @keyframes skel { 50% { opacity: .55; } }
 
 @media (max-width: 1080px) {

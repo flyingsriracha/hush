@@ -10,7 +10,7 @@
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Geist:wght@300;400;500;600&family=Geist+Mono:wght@400;500&display=swap" rel="stylesheet">
 <link rel="stylesheet" href="https://unpkg.com/@phosphor-icons/web@2.1.1/src/light/style.css">
-<link rel="stylesheet" href="/app.css?v=11">
+<link rel="stylesheet" href="/app.css?v=12">
 </head>
 <body>
 <a class="skip" href="#main">Skip to content</a>
@@ -135,6 +135,7 @@
           </div>
         </div>
       </header>
+      <div id="saveState" class="err-inline" role="status" hidden></div>
       <details class="pnotes"><summary><i class="ph-light ph-caret-right"></i><span id="notesSum">Notes</span></summary><label class="sr" for="projNotes">Project notes</label><textarea id="projNotes" class="field" rows="3" maxlength="5000" placeholder="Notes for this project: brief, client, delivery, to do"></textarea><p class="hint" id="notesCount" aria-live="polite"></p></details>
       <div id="speakerMap" class="speaker-map" hidden></div>
       <div id="videoPanel" class="video-panel card" hidden></div>
@@ -236,6 +237,6 @@
   </section>
 </div>
 <div id="toasts" class="toasts" role="status" aria-live="polite"></div>
-<script src="/app.js?v=11"></script>
+<script src="/app.js?v=12"></script>
 </body>
 </html>

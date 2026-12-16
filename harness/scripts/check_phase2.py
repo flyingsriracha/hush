@@ -11,6 +11,8 @@ from pathlib import Path
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+T0 = Path(tempfile.mkdtemp())  # before `import server`: importing it opens (and migrates) the data dir
+os.environ["HUSH_DATA_DIR"], os.environ["HUSH_OUTPUTS_DIR"] = str(T0 / "data"), str(T0 / "outputs")
 import server as S  # noqa: E402
 
 SR = S.SR
@@ -166,8 +168,9 @@ f0 = S.clip_fp(db_c, [])
 setv(description="A loud man")
 assert S.clip_fp(db_c, []) != f0                                          # DramaBox reads the description
 assert S.clip_fp({**db_c, "engine": "qwen3", "mode": "design"}, []) == S.clip_fp({**db_c, "engine": "qwen3", "mode": "design"}, [])
-# old formula (v1) is what the one-time restamp maps from: same for voice-less clips, different with a clone voice
-assert S.clip_fp(base, L, v1=True) == S.clip_fp(base, L) and S.clip_fp(c, LX, v1=True) != S.clip_fp(c, LX)
+# legacy formula is what the one-time restamp maps from: same for plain text, different where an override hides a word
+assert S.clip_fp(c, LX, legacy=True) == S.clip_fp(c, LX)
+assert S.clip_fp({**c, "text": "[[ETAS|Ee-tass]]"}, LX, legacy=True) != S.clip_fp({**c, "text": "[[ETAS|Ee-tass]]"}, LX)
 
 
 # --- take generation: fp snapshot from the SAVED clip before rendering; "Retry, new seed" stays fresh

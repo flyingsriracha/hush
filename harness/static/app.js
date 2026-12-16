@@ -41,12 +41,13 @@ async function loadInto(el, skeleton, fn) {
   }
 }
 const skel = (n, h = 120) => Array.from({ length: n }, () => `<div class="skel" style="height:${h}px"></div>`).join("");
-const reveal = () => {};
 
 /* ---------------- theme ---------------- */
 const THEMES = ["dark", "light", "kawaii"], THEME_NAMES = { dark: "Dark", light: "Light", kawaii: "Kawaii" };
 let waveCols = null;
 const drawers = new Set();
+/* Players whose element left the page: drop their redraw and their ResizeObserver. */
+const pruneDrawers = () => drawers.forEach(d => { if (!d.isConnected()) { d.ro.disconnect(); drawers.delete(d); } });
 function applyTheme(t, save = true) {
   if (!THEMES.includes(t)) t = "dark";
   document.documentElement.dataset.theme = t;
@@ -57,28 +58,30 @@ function applyTheme(t, save = true) {
   else fav.href = "data:image/svg+xml," + encodeURIComponent($(t === "light" ? ".mk-light" : ".mk-dark").outerHTML
     .replace("<svg ", '<svg xmlns="http://www.w3.org/2000/svg" ').replace(/currentColor/g, t === "light" ? "#c2255c" : "#a970ff"));
   $("#themeBtn").title = `Theme: ${THEME_NAMES[t]}. Click for ${THEME_NAMES[THEMES[(THEMES.indexOf(t) + 1) % 3]]}`;
-  drawers.forEach(d => d.isConnected() ? d() : drawers.delete(d));
+  pruneDrawers(); drawers.forEach(d => d());
   if (save) api("/api/prefs", { method: "PUT", body: { theme: t } }).catch(() => {});
   if (S.view === "settings") renderSettings();
 }
 const nextTheme = () => applyTheme(THEMES[(THEMES.indexOf(document.documentElement.dataset.theme) + 1) % 3]);
 
 /* ---------------- jobs ---------------- */
-const tracked = new Map();
-function track(job, cb) { tracked.set(job.id, cb); cb(job); }
+const tracked = new Map(), FINISHED = ["done", "error", "cancelled", "interrupted"];  // id -> callbacks
+function track(job, cb) {
+  if (!FINISHED.includes(job.status)) tracked.set(job.id, [...tracked.get(job.id) || [], cb]);
+  cb(job);
+}
 setInterval(async () => {
   if (!tracked.size) return;
-  try {
-    const list = await api(`/api/jobs?ids=${[...tracked.keys()].join(",")}`);
-    for (const j of list) {
-      const cb = tracked.get(j.id);
-      if (["done", "error", "cancelled"].includes(j.status)) tracked.delete(j.id);
-      cb && cb(j);
-    }
-  } catch { /* server restarting */ }
+  let list;
+  try { list = await api(`/api/jobs?ids=${[...tracked.keys()].join(",")}`); } catch { return; /* server restarting */ }
+  for (const j of list) {
+    const cbs = tracked.get(j.id) || [];
+    if (FINISHED.includes(j.status)) tracked.delete(j.id);
+    cbs.forEach(cb => Promise.resolve(j).then(cb).catch(e => console.error(e)));  // one failing callback never starves the others
+  }
 }, 900);
 const waitJob = job => new Promise((res, rej) => track(job, j => {
-  if (j.status === "done") res(j.result); else if (j.status === "error") rej(new Error(j.error)); else if (j.status === "cancelled") rej(new Error("cancelled"));
+  if (j.status === "done") res(j.result); else if (FINISHED.includes(j.status)) rej(new Error(j.status === "error" ? j.error : j.status));
 }));
 
 /* ---------------- audio + waveform ---------------- */
@@ -123,9 +126,9 @@ function player(url, dur, label = "audio", opts = {}) {
     if (opts.elapsed) dl.textContent = on && AUD.currentTime > 0 ? `${fmt(AUD.currentTime)} / ${fmt(dur)}` : fmt(dur);
   };
   draw.isConnected = () => el.isConnected;
-  drawers.add(draw);
-  requestAnimationFrame(() => peaks(url).then(x => { p = x; draw(); }).catch(() => {}));
-  new ResizeObserver(draw).observe(cv);
+  draw.ro = new ResizeObserver(draw); draw.ro.observe(cv);
+  // a frame later, so players built in the same batch but not yet attached are not taken for detached ones
+  requestAnimationFrame(() => { pruneDrawers(); drawers.add(draw); peaks(url).then(x => { p = x; draw(); }).catch(() => {}); });
   el._draw = draw;
   el._seek = t => seekTo(url, el, t);
   btn.onclick = e => { e.stopPropagation(); toggle(url, el); };
@@ -399,35 +402,78 @@ function sourceEditor(el, o, onChange, { getTextArea, getText, getDur = () => nu
 const PSET = ["lufs", "room_tone", "room_tone_db", "tighten_edges", "fit_place", "normalize", "bed_db", "keep_original", "original_db", "lang", "notes"];
 const LANG_NAMES = { auto: "Auto", en: "English", zh: "中文" };
 const lineLang = c => c.lang || S.project?.lang || "auto";
-let saveTimer = null;
+let saveTimer = null, saveFor = null;  // saveFor: the project a pending (debounced or failed) save belongs to
 const cur = () => S.project?.clips.find(x => x.id === S.sel);
 const lineTA = c => $(`#lineList [data-id="${c.id}"] textarea`);
-let saveQ = Promise.resolve();  // saves run one after another, so an older save can never land after a newer one
-function scheduleSave() { clearTimeout(saveTimer); saveTimer = setTimeout(() => saveNow(false).catch(e => toast(e.message, true)), 600); }
-function saveNow(replace = true) {
-  clearTimeout(saveTimer); saveTimer = null;
-  const run = saveQ.then(() => doSave(replace), () => doSave(replace));
+let saveQ = Promise.resolve(), saving = 0;  // one save in flight at a time, so this tab never 409s against itself
+const conflicted = new Set(), failedSave = new Set();
+const CONFLICT = "Changed in another tab. Reload to see the latest version.";
+function scheduleSave() {
+  if (!S.project || conflicted.has(S.project.id)) return;
+  if (saveFor && saveFor.id !== S.project.id) queueSave(saveFor, false).catch(() => {});  // another project's pending save goes first
+  saveFor = S.project; clearTimeout(saveTimer);
+  saveTimer = setTimeout(() => saveNow(false, saveFor).catch(() => {}), 600);
+}
+/* Runs any pending save, then this one. over: body fields to send instead of the project's own (undo). */
+function saveNow(replace = true, p = S.project, over = null, now = false) {
+  const pend = saveFor; clearTimeout(saveTimer); saveTimer = null; saveFor = null;
+  if (pend && pend.id !== p?.id) queueSave(pend, false, null, now).catch(() => {});
+  return queueSave(p, replace, over, now);
+}
+function queueSave(p, replace, over, now) {
+  // resolved when it runs: a replace save swaps S.project for the server's copy (with the newer rev)
+  const go = () => doSave(p && S.project?.id === p.id ? S.project : p, replace, over, now && saving);
+  if (now && saving) return go();  // the page is going away: a queued save would never start
+  const run = saveQ.then(go, go);
   saveQ = run.catch(() => {});
   return run;
 }
-/* Leaving or hiding the page: flush a pending debounced save (keepalive lets it finish after the page is gone). */
-const flushSave = () => { if (saveTimer) saveNow(false).catch(() => {}); };
-addEventListener("pagehide", flushSave);
-document.addEventListener("visibilitychange", () => { if (document.visibilityState === "hidden") flushSave(); });
-async function doSave(replace) {
-  if (!S.project) return;
-  const p = S.project;
-  const body = { name: p.name, passage: p.passage, split_mode: p.split_mode, gap_ms: p.gap_ms,
-    speakers: p.speakers || {}, clips: p.clips, ...Object.fromEntries(PSET.filter(k => k in p).map(k => [k, p[k]])) };
-  // keepalive bodies are capped at 64 KB by browsers; a bigger project saves normally
-  const r = await api(`/api/projects/${p.id}`, { method: "PUT", body, keepalive: JSON.stringify(body).length < 60000 });
-  if (S.project !== p) return r;
-  if (replace) S.project = r;
+/* Pending saves first (opening or creating another project, leaving the page). */
+const dropSave = pid => { if (saveFor?.id === pid) { clearTimeout(saveTimer); saveFor = null; } failedSave.delete(pid); saveState(); };
+const flushSave = (now = false) => saveFor ? saveNow(false, saveFor, null, now) : saveQ;
+addEventListener("pagehide", () => flushSave(true).catch(() => {}));
+document.addEventListener("visibilitychange", () => { if (document.visibilityState === "hidden") flushSave().catch(() => {}); });
+/* skipRev: an unload flush that could not wait for the save in flight. */
+async function doSave(p, replace, over, skipRev) {
+  if (!p) return;
+  if (conflicted.has(p.id)) throw new Error(CONFLICT);
+  const body = { name: p.name, passage: p.passage, split_mode: p.split_mode, gap_ms: p.gap_ms, speakers: p.speakers || {},
+    ...Object.fromEntries(PSET.filter(k => k in p).map(k => [k, p[k]])), ...over, rev: p.rev ?? 0 };
+  body.clips = (body.clips || p.clips).map(({ takes, ...c }) => c);  // the server owns takes and ignores them
+  // shortcut: an unload flush while a save is in flight goes out without rev (it cannot wait), so it skips the tab check
+  if (skipRev) delete body.rev;
+  // keepalive (the save survives the page closing) bodies are capped at 64 KiB; a bigger project saves normally
+  const ka = new Blob([JSON.stringify(body)]).size < 65536;
+  let r;
+  saving++;
+  try { r = await api(`/api/projects/${p.id}`, { method: "PUT", body, keepalive: ka }); }
+  catch (e) {
+    if (e.status === 409) { conflicted.add(p.id); failedSave.delete(p.id); saveState(); throw new Error(CONFLICT); }
+    if (e.status === 404) failedSave.delete(p.id);  // project deleted: nothing to retry
+    else { failedSave.add(p.id); if (!saveFor) { saveFor = p; saveTimer = setTimeout(() => saveNow(false, p).catch(() => {}), 5000); } }  // retried on the next edit or in 5 s
+    saveState(); throw e;
+  } finally { saving--; }
+  const pr = r.project || r;
+  p.rev = r.rev ?? pr.rev ?? p.rev;
+  failedSave.delete(p.id); saveState();
+  if (S.project !== p) return pr;
+  if (replace) { pr.rev = p.rev; S.project = pr; }
   else {  // keep the client's clip objects (being edited); take server ids, takes, stale flags
-    r.clips.forEach((n, i) => { const c = p.clips[i]; if (!c) return; c.id ||= n.id; if (c.id === n.id) Object.assign(c, { takes: n.takes, active: n.active, fp: n.fp }); });
+    pr.clips.forEach((n, i) => { const c = p.clips[i]; if (!c) return; c.id ||= n.id; if (c.id === n.id) Object.assign(c, { takes: n.takes, active: n.active, fp: n.fp }); });
     refreshChrome();
   }
-  return r;
+  return pr;
+}
+/* Persistent banner: a failed save (retrying) or a save refused because another tab changed the project. */
+function saveState() {
+  const el = $("#saveState"), id = S.project?.id; if (!el) return;
+  const k = conflicted.has(id) ? "conflict" : failedSave.has(id) ? "failed" : "";
+  el.hidden = !k;
+  if (el.dataset.k === k) return;
+  el.dataset.k = k;
+  el.innerHTML = k === "conflict" ? `<i class="ph-light ph-warning-circle"></i><span>${CONFLICT}</span><button class="btn ghost small">Reload</button>`
+    : k ? `<i class="ph-light ph-warning-circle"></i><span>Not saved. Retrying; keep this tab open.</span>` : "";
+  const b = $("button", el); if (b) b.onclick = () => location.reload();
 }
 async function refreshTakes() {
   const r = await api(`/api/projects/${S.project.id}`);
@@ -439,6 +485,7 @@ async function loadProjects(openId) {
   showComposer(null);
 }
 async function openProject(id) {
+  await flushSave().catch(() => {});  // a failed save stays pending and retries
   const pr = await api(`/api/projects/${id}`);
   S.project = pr; S.fit = {}; S.est = {}; S.marks = {}; S.notes = {}; S.timeline = null;
   localStorage.lastProject = id;
@@ -511,7 +558,7 @@ function renderStudio() {
   const p = S.project;
   $("#composer").hidden = true; $("#studio").hidden = false;
   $("#projName").value = p.name; document.title = `${p.name} | Hush`;
-  renderSpeakerMap(); updateStaleBtn(); renderVideoPanel(); undoBtn();
+  renderSpeakerMap(); updateStaleBtn(); renderVideoPanel(); undoBtn(); saveState();
   S.multi = new Set([...S.multi].filter(id => p.clips.some(c => c.id === id))); bulkBar();
   const pn = $("#projNotes"); if (pn && document.activeElement !== pn) { pn.value = p.notes || ""; $("#notesSum").textContent = p.notes ? `Notes, ${p.notes.trim().split(/\s+/).length} words` : "Notes"; notesCount(); }
   const list = $("#lineList"); list.innerHTML = "";
@@ -536,13 +583,8 @@ function lineEl(c, i) {
   li.ondragleave = () => li.classList.remove("drop");
   li.ondrop = guard(async e => {
     e.preventDefault(); li.classList.remove("drop");
-    const a = S.project.clips, from = a.findIndex(x => x.id === S.dragId), to = a.indexOf(c); S.dragId = null;
-    if (from < 0 || from === to) return;
-    pushUndo("Move line");
-    const slots = a.some(x => x.start != null || x.target != null) ? a.map(x => [x.start, x.target]) : null;
-    a.splice(to, 0, a.splice(from, 1)[0]);
-    if (slots) a.forEach((x, i) => [x.start, x.target] = slots[i]);  // timing slots stay in timeline order: text and voice move
-    await saveNow(); renderStudio(); toast(`Moved line ${from + 1} to ${to + 1}${slots ? ". Timing slots stay in place; the line took the slot at its new position" : ""}`);
+    const a = S.project.clips, from = a.findIndex(x => x.id === S.dragId); S.dragId = null;
+    await moveLine(from, a.indexOf(c));
   });
   li.onclick = e => { if (!e.target.closest("button,select,a,canvas,textarea")) select(c.id); };
   paintHL(li, c); lineChrome(c, li);
@@ -621,11 +663,15 @@ function select(id, { scroll = false } = {}) {
   renderInspector();
   videoFollow(id);
 }
-async function moveClip(c, d) {
-  const a = S.project.clips, i = a.indexOf(c), j = i + d;
-  if (j < 0 || j >= a.length) return;
-  [a[i], a[j]] = [a[j], a[i]];
-  await saveNow(); renderStudio();
+async function moveLine(from, to) {
+  const a = S.project.clips;
+  if (from < 0 || to < 0 || to >= a.length || from === to) return;
+  const slots = a.some(x => x.start != null || x.target != null) ? a.map(x => [x.start, x.target]) : null;
+  pushUndo("Move line", () => {
+    a.splice(to, 0, a.splice(from, 1)[0]);
+    if (slots) a.forEach((x, i) => [x.start, x.target] = slots[i]);  // timing slots stay in timeline order: text and voice move
+  });
+  await saveNow(); renderStudio(); toast(`Moved line ${from + 1} to ${to + 1}${slots ? ". Timing slots stay in place; the line took the slot at its new position" : ""}. Undo with Cmd Z`);
 }
 function trackClip(job) {
   track(job, async j => {
@@ -636,7 +682,7 @@ function trackClip(job) {
       delete S.clipJobs[j.clip];
       await refreshTakes(); updateStaleBtn(); S.timeline = null;
       if (j.result?.qc?.flag) toast(`Line ${S.project.clips.indexOf(c) + 1}: transcript differs ${Math.round(j.result.qc.wer * 100)}%. Try a new seed`, true);
-      if (S.sel === c.id) renderInspector();
+      if (S.sel === c.id) takeRefresh(c);
     }
     if (j.status === "error") toast(`Line failed: ${j.error}`, true);
     lineChrome(c);
@@ -659,7 +705,7 @@ async function planDialog(scope = "all", ids = null) {
     const r = await api(`/api/projects/${pid}/plan`, { method: "POST", body: { scope, force, ids, draft } });
     const el = $(".plan", b);
     el.innerHTML = `<p class="plan-sum"><span><b>${r.generate}</b>generate</span><span><b>${r.reuse}</b>reuse${r.switch ? ` (${r.switch} switch to a matching take)` : ""}</span><span><b>${r.wont_fit}</b>won't fit</span><span><b>${dur(r.eta_s)}</b>estimated time</span></p>
-      <p class="hint">Generate ${r.generate}, reuse ${r.reuse}, ${r.wont_fit} won't fit, estimated time ${dur(r.eta_s)} (from each engine's measured real-time factor: ${Object.entries(r.rtf).map(([k, v]) => `${ENGINES[k] || k} ${v}`).join(", ")}).</p>
+      <p class="hint">Generate ${r.generate}, reuse ${r.reuse}, ${r.wont_fit} won't fit, estimated time ${dur(r.eta_s)} (from each engine's measured real-time factor: ${Object.entries(r.rtf).map(([k, v]) => `${esc(ENGINES[k] || k)} ${v}`).join(", ")}).</p>
       <label class="check"><input type="checkbox" class="force" ${force ? "checked" : ""}> Also regenerate lines whose take is still current</label>
       ${r.draft_offer ? `<div class="draft-offer"><label class="check"><input type="checkbox" class="draft" ${draft ? "checked" : ""}> ${esc(r.draft_offer.label)}</label><p class="hint">${esc(r.draft_offer.detail)}</p></div>` : ""}
       <div class="plan-list">${r.items.map(x => `<div class="plan-row"><span class="mono small faint">${pad2(x.n)}</span><span class="badge ${x.action === "generate" ? "queued" : "done"}">${x.action === "switch" ? "reuse take" : x.action}</span>
@@ -693,6 +739,21 @@ async function fitAll() {
 }
 
 /* ---------------- inspector ---------------- */
+function finishFor(el, c, tk) {
+  if (tk) finishSection(el, c, tk, () => { scheduleSave(); lineChrome(c); }, (S.voices.find(v => v.id === c.voice_id) || {}).finish);
+  else el.innerHTML = `<p class="hint">Generate a take first. Tempo, pitch, EQ and loudness then apply to it in place, without regenerating.</p>`;
+}
+/* A new take for the selected line: redraw only what shows the take, so notes typed elsewhere in the inspector stay. */
+function takeRefresh(c) {
+  const el = $("#inspector"), tk = activeTake(c), t = $(".take", el);
+  if (!t) return;
+  takeSection(t, c, tk, S.project.clips.indexOf(c));
+  $(".gen1", el).innerHTML = `<i class="ph-light ph-play"></i>${tk ? "Regenerate" : "Generate"}`;
+  finishFor($(".fsec", el), c, tk);
+  // Tune with AI follows the new take unless it is in use (focus or a suggestion showing); typed feedback stays
+  const tune = $(".tune", el), fb = $(".fb", tune);
+  if (!fb || !tune.contains(document.activeElement) && !$(".tout", tune).childElementCount) { const v = fb?.value; tuneBox(tune, c); if (v) $(".fb", tune).value = v; }
+}
 function renderInspector() {
   const el = $("#inspector"), c = cur();
   if (!c) { el.innerHTML = `<div class="empty"><i class="ph-light ph-cursor-click"></i>Select a line to set its voice, timing and finish.</div>`; return; }
@@ -720,12 +781,13 @@ function renderInspector() {
     <details class="sec"><summary><i class="ph-light ph-caret-right"></i>Tune with AI</summary><div class="sec-body tune"></div></details>`;
   takeSection($(".take", el), c, tk, i);
   inspNote(c);
-  $(".up", el).onclick = guard(() => moveClip(c, -1));
-  $(".down", el).onclick = guard(() => moveClip(c, 1));
+  const at = () => S.project.clips.indexOf(c);
+  $(".up", el).onclick = guard(() => moveLine(at(), at() - 1));
+  $(".down", el).onclick = guard(() => moveLine(at(), at() + 1));
   $(".del", el).onclick = guard(async () => {
-    pushUndo(`Delete line ${pad2(S.project.clips.indexOf(c) + 1)}`);
     const k = S.project.clips.indexOf(c);
-    S.project.clips = S.project.clips.filter(x => x !== c); S.sel = S.project.clips[Math.min(k, S.project.clips.length - 1)]?.id || null;
+    pushUndo(`Delete line ${pad2(k + 1)}`, () => S.project.clips = S.project.clips.filter(x => x !== c));
+    S.sel = S.project.clips[Math.min(k, S.project.clips.length - 1)]?.id || null;
     await saveNow(); renderStudio(); toast("Line deleted. Undo (Cmd Z) brings it back with its takes");
   });
   $(".gen1", el).onclick = guard(() => generateClip(c));
@@ -736,22 +798,35 @@ function renderInspector() {
   sourceEditor($(".se", el), c, onSrc, { getTextArea: () => lineTA(c), getText: () => c.text, getDur: () => tk?.duration });
   timingSection($(".tim", el), c);
   actBox($(".actbox", el), c);
-  if (tk) finishSection($(".fsec", el), c, tk, () => { scheduleSave(); lineChrome(c); }, (S.voices.find(v => v.id === c.voice_id) || {}).finish);
-  else $(".fsec", el).innerHTML = `<p class="hint">Generate a take first. Tempo, pitch, EQ and loudness then apply to it in place, without regenerating.</p>`;
+  finishFor($(".fsec", el), c, tk);
   tuneBox($(".tune", el), c);
   mirrorBox($(".mirror", el), c);
   $(".all", el).onclick = guard(async () => {
     const keys = ["engine", "mode", "voice_id", "instruct", "upload_id", "ref_text", "emotion", "scene", "speed"];
-    S.project.clips.forEach(x => keys.forEach(k => x[k] = c[k]));
-    await saveNow(); renderStudio(); toast("Applied to all lines");
+    pushUndo("Use this voice for all lines", () => S.project.clips.forEach(x => keys.forEach(k => x[k] = c[k])));
+    await saveNow(); renderStudio(); toast("Applied to all lines. Undo with Cmd Z");
   });
 }
-/* Undo (this session): snapshots of the clip list before delete line / bulk edits / reorders / applied markup;
-   deleted takes are soft-deleted on the server and restored. */
-function pushUndo(label) {
-  S.undo.push({ label, pid: S.project.id, pname: S.project.name, sel: S.sel, clips: JSON.parse(JSON.stringify(S.project.clips.map(({ takes, ...c }) => c))) });
+/* Undo (this session). A step records only what it changed: removed lines (with their positions), per-line old
+   values, the old order and old project fields, so undoing it keeps everything edited since. Deleted takes are
+   soft-deleted on the server and restored. pushUndo(label, mutate) runs mutate and diffs before/after. */
+const PUNDO = ["passage", "split_mode", "speakers"];
+function pushUndo(label, mutate) {
+  const p = S.project, snap = () => ({ clips: JSON.parse(JSON.stringify(p.clips.filter(c => c.id).map(({ takes, ...c }) => c))), proj: JSON.parse(JSON.stringify(Object.fromEntries(PUNDO.map(k => [k, p[k] ?? null])))) });
+  const a = snap(); mutate(); const b = snap();
+  const same = (x, y) => JSON.stringify(x) === JSON.stringify(y);
+  const after = new Map(b.clips.map(c => [c.id, c])), common = a.clips.filter(c => after.has(c.id));
+  const u = { label, pid: p.id, pname: p.name, sel: S.sel,
+    removed: a.clips.map((c, i) => ({ i, c })).filter(x => !after.has(x.c.id)),
+    changed: common.map(c => { const n = after.get(c.id), old = {};
+      for (const k of new Set([...Object.keys(c), ...Object.keys(n)])) if (!same(c[k], n[k])) old[k] = c[k];
+      return Object.keys(old).length ? { id: c.id, old } : null; }).filter(Boolean),
+    order: same(common.map(c => c.id), b.clips.filter(c => common.some(x => x.id === c.id)).map(c => c.id)) ? null : common.map(c => c.id),
+    proj: Object.fromEntries(PUNDO.filter(k => !same(a.proj[k], b.proj[k])).map(k => [k, a.proj[k]])) };
+  S.undo.push(u);
   if (S.undo.length > 50) S.undo.shift();
   undoBtn();
+  return u;
 }
 function undoBtn() { const b = $("#undoBtn"); if (!b) return; const u = S.undo.at(-1); b.disabled = !u; b.title = !u ? "Nothing to undo" : u.pid !== S.project?.id ? `Undo: ${u.label}, in project “${u.pname || u.pid}”` : `Undo: ${u.label} (Cmd Z)`; b.setAttribute("aria-label", b.title); }
 async function undo() {
@@ -763,9 +838,16 @@ async function undo() {
       await api(`/api/projects/${u.pid}/clips/${u.take.cid}/takes/${u.take.tid}/delete`, { method: "POST", body: { restore: true, active: u.take.was } });
       S.undo.pop();
       await refreshTakes();
-    } else {
-      S.project.clips = u.clips.map(c => ({ ...c, takes: [] }));
-      await saveNow(true); S.undo.pop(); S.sel = u.sel;
+    } else {  // built on copies: S.project changes only once the save succeeds
+      const clips = S.project.clips.filter(c => !u.added?.includes(c.id)).map(c => ({ ...c }));
+      for (const { id, old } of u.changed) { const c = clips.find(x => x.id === id); if (c) for (const k in old) c[k] = old[k] ?? null; }
+      if (u.order) {  // the lines of the step that still exist go back to their old order, in the slots they hold now
+        const pos = new Map(u.order.map((id, i) => [id, i])), slots = clips.flatMap((c, i) => pos.has(c.id) ? [i] : []);
+        const back = slots.map(i => clips[i]).sort((x, y) => pos.get(x.id) - pos.get(y.id));
+        slots.forEach((s, k) => clips[s] = back[k]);
+      }
+      for (const { i, c } of u.removed) if (!clips.some(x => x.id === c.id)) clips.splice(Math.min(i, clips.length), 0, c);
+      await saveNow(true, S.project, { ...u.proj, clips }); S.undo.pop(); S.sel = u.sel;
     }
   } catch (e) { undoBtn(); toast(`Undo failed (${u.label}): ${e.message}. The step is kept; try again.`, true); return; }
   S.timeline = null; renderStudio(); toast(`Undone: ${u.label}`);
@@ -782,11 +864,11 @@ function bulkBar() {
     <button class="btn ghost small danger bdel"><i class="ph-light ph-trash"></i>Delete</button>
     <button class="btn ghost small all">Select all</button><button class="btn ghost small none">Clear</button>`;
   const picked = () => S.project.clips.filter(c => S.multi.has(c.id));
-  const apply = guard(async (label, fn) => { pushUndo(label); picked().forEach(fn); await saveNow(false); renderStudio(); toast(`${label}: ${n} lines. Undo with Cmd Z`); });
+  const apply = guard(async (label, fn) => { pushUndo(label, () => picked().forEach(fn)); await saveNow(false); renderStudio(); toast(`${label}: ${n} lines. Undo with Cmd Z`); });
   $("#bulkVoice").onchange = e => { const v = e.target.value; if (v) apply(`Voice ${voiceName(v)}`, c => { c.voice_id = v; c.mode = "voice"; }); };
   $("#bulkEngine").onchange = e => { const v = e.target.value; if (v) apply(`Engine ${ENGINES[v]}`, c => { c.engine = v; if (v !== "omnivoice" && !["voice", "design"].includes(c.mode)) c.mode = "voice"; if (v === "dramabox") c.mode = "voice"; }); };
   $(".regen", el).onclick = guard(() => planDialog("all", [...S.multi]));
-  $(".bdel", el).onclick = guard(async () => { pushUndo(`Delete ${n} lines`); S.project.clips = S.project.clips.filter(c => !S.multi.has(c.id)); S.multi.clear(); await saveNow(); renderStudio(); toast(`${n} lines deleted. Undo with Cmd Z`); });
+  $(".bdel", el).onclick = guard(async () => { pushUndo(`Delete ${n} lines`, () => S.project.clips = S.project.clips.filter(c => !S.multi.has(c.id))); S.multi.clear(); await saveNow(); renderStudio(); toast(`${n} lines deleted. Undo with Cmd Z`); });
   $(".all", el).onclick = () => { S.project.clips.forEach(c => S.multi.add(c.id)); renderStudio(); };
   $(".none", el).onclick = () => { S.multi.clear(); renderStudio(); };
 }
@@ -811,7 +893,7 @@ function mirrorBox(el, c) {
       ${r.suggestion.changes.length ? `<span class="lbl">Suggested markup</span><div class="instruct-out">${esc(r.suggestion.text)}</div><p class="hint">${esc(r.suggestion.changes.join("; "))}</p>
         ${r.suggestion.blocked ? `<p class="hint"><i class="ph-light ph-warning"></i> Not applied automatically: ${esc(r.suggestion.blocked)}.</p>` : `<button class="btn primary small ap" style="margin-top:8px"><i class="ph-light ph-check"></i>Apply markup</button>`}` : `<p class="hint">No pause or pace change to suggest.</p>`}
       ${r.note ? `<span class="lbl">Director note</span><div class="instruct-out">${esc(r.note)}</div><button class="btn ghost small tn" style="margin-top:8px"><i class="ph-light ph-sparkle"></i>Use in Tune with AI</button>` : ""}`;
-    const ap = $(".ap", out); if (ap) ap.onclick = () => { pushUndo("Apply mirror markup"); c.text = r.suggestion.text; const ta = lineTA(c); if (ta) { ta.value = c.text; ta.dispatchEvent(new Event("input", { bubbles: true })); } toast("Markup applied. Generate to hear it (Undo restores the line)"); };
+    const ap = $(".ap", out); if (ap) ap.onclick = () => { pushUndo("Apply mirror markup", () => c.text = r.suggestion.text); const ta = lineTA(c); if (ta) { ta.value = c.text; ta.dispatchEvent(new Event("input", { bubbles: true })); } toast("Markup applied. Generate to hear it (Undo restores the line)"); };
     const tn = $(".tn", out); if (tn) tn.onclick = () => { const d = $("#inspector .tune")?.closest("details"); if (d) d.open = true; const fb = $("#inspector .tune .fb"); if (fb) { fb.value = r.note; fb.focus(); } };
   }), "recording");
 }
@@ -832,7 +914,7 @@ function actBox(el, c) {
     $$(".use", out).forEach(b => b.onclick = () => {
       const np = $(`#actP${b.dataset.k}`, out).value.trim(), old = (c.db_prompt || "").trim();
       if (old && old !== np && !r.takes.some(t => t.prompt.trim() === old) && !confirm("Replace the scene prompt you wrote by hand with this reading? Undo (Cmd Z) restores it.")) return;
-      pushUndo("Use this reading"); c.db_prompt = np; scheduleSave(); renderInspector(); toast("Scene prompt set. Generate to hear it (Undo restores the previous prompt)");
+      pushUndo("Use this reading", () => c.db_prompt = np); scheduleSave(); renderInspector(); toast("Scene prompt set. Generate to hear it (Undo restores the previous prompt)");
     });
   };
   $(".go", el).onclick = guard(async e => { const b = e.currentTarget; b.disabled = true; try { await run(false); } finally { b.disabled = false; } });
@@ -1093,9 +1175,9 @@ function projectSettings() {
   api("/api/normalize", { method: "POST", body: { text: "It's $5.99 at 3:30 pm on the 21st, Dr. Lee said, in 1984." } }).then(r => $(".nmex", b).textContent = `Example: “It's $5.99 at 3:30 pm on the 21st, Dr. Lee said, in 1984.” is spoken as “${r.text}”`).catch(() => {});
   const bedRow = () => { const bd = S.project.bed; $(".bedrow", b).innerHTML = bd ? `<span class="tag"><i class="ph-light ph-music-notes"></i>${esc(bd.name)}, ${secs1(bd.duration)}, ${bd.lufs ?? "?"} LUFS</span><button class="btn ghost small danger rm">Remove</button>` : `<label class="btn ghost small"><i class="ph-light ph-upload-simple"></i>Upload music<input type="file" accept="audio/*" hidden></label><span class="hint">None. The bed loops and fades out at the end.</span>`;
     const inp = $("input[type=file]", $(".bedrow", b)); if (inp) inp.onchange = guard(async e => { const f = e.target.files[0]; if (!f) return; const fd = new FormData(); fd.append("file", f, f.name); toast("Uploading"); S.project.bed = await api(`/api/projects/${p.id}/bed`, { method: "POST", body: fd }); bedRow(); });
-    const rm = $(".rm", $(".bedrow", b)); if (rm) rm.onclick = guard(async () => { await api(`/api/projects/${p.id}/bed`, { method: "DELETE" }); delete S.project.bed; bedRow(); }); };
+    const rm = $(".rm", $(".bedrow", b)); if (rm) rm.onclick = guard(async () => { if (!confirm(`Remove the music bed “${bd.name}”? Hush's copy of the file is deleted.`)) return; await api(`/api/projects/${p.id}/bed`, { method: "DELETE" }); delete S.project.bed; bedRow(); }); };
   const vidRow = () => { const v = S.project.video; $(".vidrow", b).innerHTML = v ? `<span class="tag"><i class="ph-light ph-film-strip"></i>${esc(v.name)}, ${secs1(v.duration)}, ${v.width}x${v.height} ${esc(v.codec)}</span><button class="btn ghost small danger rm">Detach</button>` : `<span class="hint">No video. Attach one from the Video button.</span>`;
-    const rm = $(".rm", $(".vidrow", b)); if (rm) rm.onclick = guard(async () => { await api(`/api/projects/${p.id}/video`, { method: "DELETE" }); delete S.project.video; vidRow(); renderVideoPanel(); }); };
+    const rm = $(".rm", $(".vidrow", b)); if (rm) rm.onclick = guard(async () => { if (!confirm(`Detach the video “${v.name}”? Hush's copy of the file is deleted.`)) return; await api(`/api/projects/${p.id}/video`, { method: "DELETE" }); delete S.project.video; vidRow(); renderVideoPanel(); }); };
   bedRow(); vidRow();
   $(".sv", b).onclick = guard(async () => { Object.assign(S.project, st, { gap_ms: gap }); await saveNow(false); S.timeline = null; closeModal(); toast("Project settings saved"); refreshChrome(); loadMarks(); });
 }
@@ -1133,7 +1215,7 @@ function renderVideoPanel() {
     $(".vstat", el).textContent = "Building the voice-over";
     const r = await api(`/api/projects/${p.id}/preview`);
     S.timeline = r.timeline; VA.src = r.url; drawStrip();
-    $(".vstat", el).textContent = `${esc(p.video.name)}: video ${secs1(p.video.duration)}, voice-over ${secs1(r.timeline.duration)}, ${r.timeline.clips.length} lines.`;
+    $(".vstat", el).textContent = `${p.video.name}: video ${secs1(p.video.duration)}, voice-over ${secs1(r.timeline.duration)}, ${r.timeline.clips.length} lines.`;
   };
   const seekV = t => { v.currentTime = t; VA.currentTime = t; ph.style.transform = `translateX(${t / total() * strip.clientWidth}px)`; };
   el._seek = seekV;
@@ -1180,12 +1262,15 @@ function initStudio() {
       await openProject(p.id);
     } else {
       const r = await api("/api/split", { method: "POST", body: { text: passage, mode: S.splitMode } });
-      if (S.project.clips.some(c => c.takes?.length) && !confirm("Replace all lines? Existing takes stay in History but leave the project.")) return;
+      if (S.project.clips.some(c => c.text?.trim()) && !confirm(`Replace all ${S.project.clips.length} lines with the new script? Existing takes stay in History. Undo (Cmd Z) brings the old lines back.`)) return;
       const names = [...new Set(r.speakers || [])].filter(Boolean);
-      S.project.speakers = Object.fromEntries(names.map(n => [n, speakers[n] || voice_id]));
-      Object.assign(S.project, { passage, split_mode: S.splitMode, clips: r.parts.map((text, i) => { const sp = r.speakers?.[i] || null;
-        return { text, speaker: sp, voice_id: sp ? S.project.speakers[sp] : voice_id, engine: S.meta.default_engine, mode: "voice", chapter: r.chapters?.[i] || null, start: r.starts?.[i] ?? null, target: r.targets?.[i] ?? null }; }) });
-      await saveNow(); S.sel = S.project.clips[0]?.id; renderStudio();
+      const u = pushUndo("Replace lines", () => {
+        S.project.speakers = Object.fromEntries(names.map(n => [n, speakers[n] || voice_id]));
+        Object.assign(S.project, { passage, split_mode: S.splitMode, clips: r.parts.map((text, i) => { const sp = r.speakers?.[i] || null;
+          return { text, speaker: sp, voice_id: sp ? S.project.speakers[sp] : voice_id, engine: S.meta.default_engine, mode: "voice", chapter: r.chapters?.[i] || null, start: r.starts?.[i] ?? null, target: r.targets?.[i] ?? null }; }) });
+      });
+      await saveNow(); u.added = S.project.clips.map(c => c.id);  // new lines get their ids from the server; undo removes them
+      S.sel = S.project.clips[0]?.id; renderStudio();
     }
     if (gen) await planDialog("all");
   });
@@ -1209,10 +1294,10 @@ function initStudio() {
     if (a === "settings") projectSettings();
     if (a === "direct") await directAll();
     if (a === "resplit") showComposer(S.project);
-    if (a === "new") { await saveNow(false); localStorage.removeItem("lastProject"); showComposer(null); $("#passage").focus(); }
+    if (a === "new") { await flushSave(); localStorage.removeItem("lastProject"); showComposer(null); $("#passage").focus(); }
     if (a === "delete") {
       if (!confirm(`Delete project “${S.project.name}”? Its takes stay in outputs; its video, music bed and joined exports are removed.`)) return;
-      await api(`/api/projects/${S.project.id}`, { method: "DELETE" }); localStorage.removeItem("lastProject"); showComposer(null);
+      dropSave(S.project.id); await api(`/api/projects/${S.project.id}`, { method: "DELETE" }); localStorage.removeItem("lastProject"); showComposer(null);
     }
   }));
 }
@@ -1564,20 +1649,18 @@ function renderCreate() {
     R.innerHTML = `<h2>Clean audio, one speaker</h2><p class="hint">A quiet room and 5 to 15 s of natural speech works best. Recording uses your browser microphone. The clip is resampled to 24 kHz mono.</p>`;
     $(".go", L).onclick = guard(async e => { const btn_ = e.currentTarget; btn_.disabled = true; await created(await api("/api/voices", { method: "POST", body: body({ upload_id: upload.id }, { origin: upload.recorded ? "recorded" : "uploaded", ref_text: $("#cRt").value }) })); });
   }
-  reveal(document);
 }
 
 /* ---------------- sliders with live explanations ---------------- */
 const pct = x => Math.round(Math.abs(x) * 100);
 const sgn = (v, neg, pos) => v < 0 ? neg : pos;
-const secs = x => x == null ? "" : `${x.toFixed(1)} s`;
 /* Style: generation-side, -1..+1. dyn(v, ctx) gets ctx = {engine, mode, plan, dur}. */
 const STYLE_DEFS = [
   { k: "pace", label: "Pace", what: "How quickly the words come.", rec: [-0.5, 0.5], warn: v => Math.abs(v) > 0.75,
     dyn: (v, c) => { if (!v) return "Neutral, the voice's natural pace.";
-      if (c.engine === "qwen3" && c.mode !== "design") { const t = 1 + 0.2 * v; return `About ${pct(t - 1)}% ${sgn(v, "slower", "faster")} by pitch-preserving time-stretch after generation (Qwen3 has no speed control).${c.dur ? ` This ${secs(c.dur)} take would become ~${secs(c.dur / t)}.` : ""}${Math.abs(v) > 0.75 ? " Beyond ±15% stretching artefacts become audible." : ""}`; }
+      if (c.engine === "qwen3" && c.mode !== "design") { const t = 1 + 0.2 * v; return `About ${pct(t - 1)}% ${sgn(v, "slower", "faster")} by pitch-preserving time-stretch after generation (Qwen3 has no speed control).${c.dur ? ` This ${secs1(c.dur)} take would become ~${secs1(c.dur / t)}.` : ""}${Math.abs(v) > 0.75 ? " Beyond ±15% stretching artefacts become audible." : ""}`; }
       if (c.engine === "dramabox") return `duration_multiplier ${(1.1 - 0.25 * v).toFixed(2)} (default 1.10): ${v < 0 ? "more time per word, longer breaths" : "tighter, quicker delivery"}.`;
-      if (c.engine === "omnivoice") return `Speed × ${(1 + 0.25 * v).toFixed(2)} on top of the voice speed${c.dur ? `, this ${secs(c.dur)} take would land near ${secs(c.dur / (1 + 0.25 * v))}` : ""}.`;
+      if (c.engine === "omnivoice") return `Speed × ${(1 + 0.25 * v).toFixed(2)} on top of the voice speed${c.dur ? `, this ${secs1(c.dur)} take would land near ${secs1(c.dur / (1 + 0.25 * v))}` : ""}.`;
       return `Adds “${Math.abs(v) < .5 ? "slightly " : ""}${v < 0 ? "a slow, unhurried pace" : "a brisk, quick pace"}” to the voice description, the model decides how much.`; } },
   { k: "energy", label: "Energy", what: "How much drive and projection the delivery has.", rec: [-0.6, 0.6], warn: v => v > 0.85,
     dyn: (v) => !v ? "Neutral." : `Asks for ${Math.abs(v) < .5 ? "slightly " : ""}${v < 0 ? "calm, low-key energy, softer, intimate" : "lively, high energy, brighter, more projected"}${v > .85 ? "; at the very top some voices start to shout" : ""}.` },
@@ -1601,7 +1684,7 @@ const STYLE_DEFS = [
 const FINISH_DEFS = [
   { k: "tempo", label: "Tempo", min: 0.8, max: 1.2, step: 0.01, def: 1, rec: [0.92, 1.08], warn: v => v < 0.85 || v > 1.15, fmt: v => v.toFixed(2) + "×",
     what: "Speeds the take up or down without changing pitch.",
-    dyn: (v, c) => v === 1 ? "Original speed." : `About ${pct(v - 1)}% ${v < 1 ? "slower, more room for breaths; good for calm narration" : "faster, tighter, more energetic"}.${c.dur ? ` This ${secs(c.dur)} clip becomes ~${secs(c.dur / v)}.` : ""}${v < .85 || v > 1.15 ? " Beyond ±15% you'll hear stretching artefacts." : ""}` },
+    dyn: (v, c) => v === 1 ? "Original speed." : `About ${pct(v - 1)}% ${v < 1 ? "slower, more room for breaths; good for calm narration" : "faster, tighter, more energetic"}.${c.dur ? ` This ${secs1(c.dur)} clip becomes ~${secs1(c.dur / v)}.` : ""}${v < .85 || v > 1.15 ? " Beyond ±15% you'll hear stretching artefacts." : ""}` },
   { k: "pitch", label: "Pitch", min: -3, max: 3, step: 0.1, def: 0, rec: [-1.5, 1.5], warn: v => Math.abs(v) > 2, fmt: v => (v > 0 ? "+" : "") + v.toFixed(1) + " st",
     what: "Shifts the voice up or down in semitones (resample method: formants move too).",
     dyn: (v, c) => !v ? "Original pitch." : `${v > 0 ? "Brighter, younger-sounding" : "Deeper, heavier"}${c.pitch ? `, median ${Math.round(c.pitch)} Hz → ~${Math.round(c.pitch * 2 ** (v / 12))} Hz` : ""}. ${Math.abs(v) > 2 ? "Beyond ±2 st it starts to sound artificial (no formant-preserving shifter in this ffmpeg build)." : "Up to ±2 st stays natural."}` },
@@ -1622,7 +1705,7 @@ const FINISH_DEFS = [
     dyn: v => !v ? "Dry." : v > .5 ? `${v.toFixed(2)}: clearly roomy, sounds like a hallway; fine for effect, not narration.` : `${v.toFixed(2)}: a little space around the voice, less “in your head”.` },
   { k: "max_pause", label: "Tighten pauses", min: 0, max: 2, step: 0.05, def: 0, rec: [0.3, 1.0], warn: v => v > 0 && v < 0.3, fmt: v => v < 0.15 ? "off" : `≤ ${v.toFixed(2)} s`,
     what: "Shortens any silence longer than the limit (and trims start/end).",
-    dyn: (v, c) => v < 0.15 ? "Off, pauses as generated." : `Any pause longer than ${v.toFixed(2)} s is cut down to ${v.toFixed(2)} s${v < .3 ? ", this tight, sentences run into each other" : ""}.${c.dur ? ` Current take: ${secs(c.dur)}.` : ""}` },
+    dyn: (v, c) => v < 0.15 ? "Off, pauses as generated." : `Any pause longer than ${v.toFixed(2)} s is cut down to ${v.toFixed(2)} s${v < .3 ? ", this tight, sentences run into each other" : ""}.${c.dur ? ` Current take: ${secs1(c.dur)}.` : ""}` },
 ];
 
 /* Range sliders bound to obj (only non-default values are stored); inherit = voice-level defaults shown when unset. */
@@ -1751,18 +1834,22 @@ async function renderProjects() {
       <div class="row gap wrap"><div class="grow"><div class="name">${esc(p.name)}</div>
         <div class="small faint">${p.clips} clips, ${p.generated}/${p.clips} generated, ${fmt(p.duration)}, edited ${ago(p.updated)}</div></div>
         <button class="btn primary small open">Open <span class="ic"><i class="ph-light ph-arrow-up-right"></i></span></button></div>
-      <div class="row gap wrap" style="margin-top:10px">${p.engines.map(e => `<span class="badge">${ENGINES[e] || e}</span>`).join("")}${p.speakers.map(n => `<span class="tag">${esc(n)}</span>`).join("")}${p.stale ? `<span class="badge warn">${p.stale} stale</span>` : ""}
+      <div class="row gap wrap" style="margin-top:10px">${p.engines.map(e => `<span class="badge">${esc(ENGINES[e] || e)}</span>`).join("")}${p.speakers.map(n => `<span class="tag">${esc(n)}</span>`).join("")}${p.stale ? `<span class="badge warn">${p.stale} stale</span>` : ""}
         <span class="grow"></span>
         <button class="iconbtn ren" aria-label="Rename ${esc(p.name)}" title="Rename"><i class="ph-light ph-pencil-simple"></i></button>
         <button class="iconbtn dup" aria-label="Duplicate ${esc(p.name)}" title="Duplicate"><i class="ph-light ph-copy"></i></button>
         <button class="iconbtn danger del" aria-label="Delete ${esc(p.name)}" title="Delete"><i class="ph-light ph-trash"></i></button></div></article>`);
     $(".open", card).onclick = guard(async () => { await openProject(p.id); location.hash = "studio"; });
-    $(".ren", card).onclick = guard(async () => { const n = prompt("Rename project", p.name); if (!n?.trim()) return; await api(`/api/projects/${p.id}`, { method: "PATCH", body: { name: n } }); if (S.project?.id === p.id) S.project.name = n; renderProjects(); });
+    $(".ren", card).onclick = guard(async () => { const n = prompt("Rename project", p.name); if (!n?.trim()) return;
+      const open = S.project?.id === p.id ? S.project : null;
+      if (open) await saveNow(false);  // the rename bumps rev: run it after this tab's own saves and take the new rev
+      const r = await api(`/api/projects/${p.id}`, { method: "PATCH", body: { name: n } });
+      if (open) { open.name = r.name ?? n; open.rev = r.rev ?? (await api(`/api/projects/${p.id}`)).rev; }
+      renderProjects(); });
     $(".dup", card).onclick = guard(async () => { const r = await api(`/api/projects/${p.id}/duplicate`, { method: "POST", body: {} }); toast(`Duplicated as “${r.name}”`); renderProjects(); });
-    $(".del", card).onclick = guard(async () => { if (!confirm(`Delete project “${p.name}”? Its clips and take history leave the app (take audio stays in outputs/; its video, music bed and joined exports are removed).`)) return; await api(`/api/projects/${p.id}`, { method: "DELETE" }); if (S.project?.id === p.id) { S.project = null; localStorage.removeItem("lastProject"); showComposer(null); } renderProjects(); });
+    $(".del", card).onclick = guard(async () => { if (!confirm(`Delete project “${p.name}”? Its clips and take history leave the app (take audio stays in outputs/; its video, music bed and joined exports are removed).`)) return; dropSave(p.id); await api(`/api/projects/${p.id}`, { method: "DELETE" }); if (S.project?.id === p.id) { S.project = null; localStorage.removeItem("lastProject"); showComposer(null); } renderProjects(); });
     el.append(card);
   });
-  reveal(el);
 }
 
 /* ---------------- History ---------------- */
@@ -1776,7 +1863,7 @@ async function renderHistory() {
     const who = it.mode === "design" ? "designed" : voiceName(it.voice_id);
     const li = html(`<li class="hitem">
       <div class="small muted htext">${esc((it.text || "").slice(0, 220))}</div>
-      <div class="meta"><span class="badge">${it.kind === "quick" ? "Quick" : "Studio"}</span>${it.project_name ? `<span class="tag">${esc(it.project_name)}</span>` : ""}${it.speaker ? `<span class="tag">${esc(it.speaker)}</span>` : ""}<span class="badge">${ENGINES[it.engine] || it.engine || "?"}</span><span class="tag">${esc(who)}</span>${qc}${it.lexicon?.length ? `<span class="badge lex"><i class="ph-light ph-ear"></i> ${esc(it.lexicon.join(", "))}</span>` : ""}${it.active ? `<span class="badge done">active</span>` : ""}${it.stale ? `<span class="badge warn">stale</span>` : ""}<span class="small faint">${ago(it.created)}</span></div>
+      <div class="meta"><span class="badge">${it.kind === "quick" ? "Quick" : "Studio"}</span>${it.project_name ? `<span class="tag">${esc(it.project_name)}</span>` : ""}${it.speaker ? `<span class="tag">${esc(it.speaker)}</span>` : ""}<span class="badge">${esc(ENGINES[it.engine] || it.engine || "?")}</span><span class="tag">${esc(who)}</span>${qc}${it.lexicon?.length ? `<span class="badge lex"><i class="ph-light ph-ear"></i> ${esc(it.lexicon.join(", "))}</span>` : ""}${it.active ? `<span class="badge done">active</span>` : ""}${it.stale ? `<span class="badge warn">stale</span>` : ""}<span class="small faint">${ago(it.created)}</span></div>
       <div class="row gap player-row"></div>
       <div class="row gap wrap acts">${it.kind === "studio" && it.project ? `<button class="btn ghost small op"><i class="ph-light ph-folder-open"></i>Open in project</button>` : ""}<button class="btn ghost small snd"><i class="ph-light ph-plus"></i>Send to a new line</button></div></li>`);
     $(".player-row", li).append(player(it.url, it.duration, "generation"), dlButtons(it.url, (it.text || "take").slice(0, 40)));
@@ -1839,43 +1926,45 @@ async function lexImport(f) {
   $(".cx", b).onclick = closeModal;
   $(".ok", b).onclick = guard(async () => { await api("/api/lexicon/import", { method: "POST", body: { format, content, apply: true } }); closeModal(); await loadLexicon(); renderWords(); toast(`Imported: ${r.counts.add} new, ${r.counts.update} changed`); });
 }
+/* Rebuilds only the cards whose entry changed, so unsaved edits on the other cards stay. */
 function renderWords() {
-  const el = $("#wordList");
-  el.innerHTML = S.lexicon.length ? "" : `<div class="empty" style="grid-column:1/-1"><i class="ph-light ph-ear"></i>No words yet. Say a product name once and Hush finds a spelling each engine pronounces your way.<br><button class="btn primary small" onclick="teachWizard()"><i class="ph-light ph-microphone"></i>Teach a word</button></div>`;
-  S.lexicon.forEach(e => {
-    const L = e.learn, best = L && Object.values(L.engines || {})[0];
-    const card = html(`<article class="wcard card">
-      <div class="row gap wrap"><div class="grow"><div class="name">${esc(e.word)}</div>
-        <div class="small faint">${e.hint ? `sounds like “${esc(e.hint)}”, ` : ""}${L?.sample_plain ? `you said <b>${esc(L.sample_plain)}</b> <span class="mono">/${esc((L.sample_phonemes || []).join(""))}/</span>, ` : ""}${best?.best_score != null ? `match ${pctS(best.best_score)}` : "unranked (no recording)"}</div></div>
-        <label class="check small"><input type="checkbox" class="en" ${e.enabled !== false ? "checked" : ""}> enabled</label>
-        <label class="check small"><input type="checkbox" class="cs" ${e.case_sensitive !== false ? "checked" : ""}> match case</label>
-        <label class="small">Language <select class="select lx-lang" aria-label="Language of ${esc(e.word)}"><option value="">any</option><option value="en" ${e.lang === "en" ? "selected" : ""}>English lines</option><option value="zh" ${e.lang === "zh" ? "selected" : ""}>Chinese lines</option></select></label></div>
-      <div class="sample"></div>
-      <div class="params sp">${["qwen3", "dramabox", "omnivoice"].map(k => `<label>${ENGINES[k]}<input class="field" data-e="${k}" value="${esc(e.spoken?.[k] || "")}" placeholder="${k === "omnivoice" ? "respelling or [CMU PHONEMES]" : "respelling"}"></label>`).join("")}</div>
-      <details class="adv"><summary><i class="ph-light ph-caret-right"></i>Per-voice spelling overrides <span class="faint">(${Object.keys(e.spoken_voice || {}).length})</span></summary>
-        <div class="ovr"></div><div class="row gap" style="margin-top:8px"><select class="select ov">${voiceOptions(null, true)}</select><button type="button" class="btn ghost small addov">Add override</button></div></details>
-      <details class="adv"><summary><i class="ph-light ph-caret-right"></i>Preview with a voice</summary><div class="prev"></div></details>
-      ${best?.generalization && best.best === e.spoken?.qwen3 ? `<p class="hint">Generalization of “${esc(best.best)}”: ${Object.values(best.generalization.voices || {}).map(g => `${esc(g.name)} ${pctS(g.bare)} bare / ${pctS(g.sentence)} in a sentence`).join(", ")}</p>` : ""}
-      <div class="row gap wrap" style="margin-top:12px"><button class="btn primary small save">Save <span class="ic"><i class="ph-light ph-check"></i></span></button>
-        <button class="btn ghost small imp" ${e.sample_url ? "" : "disabled"} title="Rerun the refine loop from your recording"><i class="ph-light ph-arrows-clockwise"></i>Improve match</button>
-        <button class="btn ghost small rer"><i class="ph-light ph-microphone"></i>Re-record</button><span class="grow"></span>
-        <button class="iconbtn danger del" aria-label="Delete ${esc(e.word)}"><i class="ph-light ph-trash"></i></button></div></article>`);
-    if (e.sample_url) $(".sample", card).append(html(`<span class="small faint">Your recording</span>`), player(e.sample_url, e.sample_duration, "your recording"));
-    const ov = { ...(e.spoken_voice || {}) };
-    const drawOv = () => { $(".ovr", card).innerHTML = Object.entries(ov).map(([vid, sp]) => `<div class="row gap" style="margin-top:6px"><span class="tag">${esc(voiceName(vid))}</span><input class="field" data-v="${esc(vid)}" value="${esc(sp)}"><button type="button" class="iconbtn rm" data-v="${esc(vid)}" aria-label="Remove override"><i class="ph-light ph-x"></i></button></div>`).join("") || `<p class="hint">None, every voice uses the engine spelling.</p>`;
-      $$(".ovr input", card).forEach(i => i.oninput = () => ov[i.dataset.v] = i.value); $$(".ovr .rm", card).forEach(b => b.onclick = () => { delete ov[b.dataset.v]; drawOv(); }); };
-    drawOv();
-    $(".addov", card).onclick = () => { const v = $(".ov", card).value; if (v && !(v in ov)) { ov[v] = e.spoken?.qwen3 || ""; drawOv(); } };
-    const cur = () => ({ word: e.word, case_sensitive: $(".cs", card).checked, enabled: $(".en", card).checked, spoken: Object.fromEntries($$(".sp [data-e]", card).map(i => [i.dataset.e, i.value])), spoken_voice: ov });
-    previewRow($(".prev", card), cur);
-    $(".save", card).onclick = guard(async () => { await api(`/api/lexicon/${e.id}`, { method: "PUT", body: cur() }); await loadLexicon(); renderWords(); toast(`${e.word} saved`); });
-    $(".en", card).onchange = $(".cs", card).onchange = $(".lx-lang", card).onchange = guard(async () => { await api(`/api/lexicon/${e.id}`, { method: "PUT", body: { enabled: $(".en", card).checked, case_sensitive: $(".cs", card).checked, lang: $(".lx-lang", card).value || null } }); await loadLexicon(); });
-    $(".imp", card).onclick = () => teachWizard({ entry: e, improve: true });
-    $(".rer", card).onclick = () => teachWizard({ entry: e });
-    $(".del", card).onclick = guard(async () => { if (!confirm(`Delete “${e.word}” and its recording?`)) return; await api(`/api/lexicon/${e.id}`, { method: "DELETE" }); await loadLexicon(); renderWords(); });
-    el.append(card);
-  });
-  reveal(el);
+  const el = $("#wordList"), old = new Map($$(".wcard", el).map(c => [c._id, c]));
+  if (!S.lexicon.length) { el.innerHTML = `<div class="empty" style="grid-column:1/-1"><i class="ph-light ph-ear"></i>No words yet. Say a product name once and Hush finds a spelling each engine pronounces your way.<br><button class="btn primary small" onclick="teachWizard()"><i class="ph-light ph-microphone"></i>Teach a word</button></div>`; return; }
+  el.replaceChildren(...S.lexicon.map(e => { const c = old.get(e.id); return c && c._json === JSON.stringify(e) ? c : wordCard(e); }));
+}
+function wordCard(e) {
+  const L = e.learn, best = L && Object.values(L.engines || {})[0];
+  const card = html(`<article class="wcard card">
+    <div class="row gap wrap"><div class="grow"><div class="name">${esc(e.word)}</div>
+      <div class="small faint">${e.hint ? `sounds like “${esc(e.hint)}”, ` : ""}${L?.sample_plain ? `you said <b>${esc(L.sample_plain)}</b> <span class="mono">/${esc((L.sample_phonemes || []).join(""))}/</span>, ` : ""}${best?.best_score != null ? `match ${pctS(best.best_score)}` : "unranked (no recording)"}</div></div>
+      <label class="check small"><input type="checkbox" class="en" ${e.enabled !== false ? "checked" : ""}> enabled</label>
+      <label class="check small"><input type="checkbox" class="cs" ${e.case_sensitive !== false ? "checked" : ""}> match case</label>
+      <label class="small">Language <select class="select lx-lang" aria-label="Language of ${esc(e.word)}"><option value="">any</option><option value="en" ${e.lang === "en" ? "selected" : ""}>English lines</option><option value="zh" ${e.lang === "zh" ? "selected" : ""}>Chinese lines</option></select></label></div>
+    <div class="sample"></div>
+    <div class="params sp">${["qwen3", "dramabox", "omnivoice"].map(k => `<label>${ENGINES[k]}<input class="field" data-e="${k}" value="${esc(e.spoken?.[k] || "")}" placeholder="${k === "omnivoice" ? "respelling or [CMU PHONEMES]" : "respelling"}"></label>`).join("")}</div>
+    <details class="adv"><summary><i class="ph-light ph-caret-right"></i>Per-voice spelling overrides <span class="faint">(${Object.keys(e.spoken_voice || {}).length})</span></summary>
+      <div class="ovr"></div><div class="row gap" style="margin-top:8px"><select class="select ov">${voiceOptions(null, true)}</select><button type="button" class="btn ghost small addov">Add override</button></div></details>
+    <details class="adv"><summary><i class="ph-light ph-caret-right"></i>Preview with a voice</summary><div class="prev"></div></details>
+    ${best?.generalization && best.best === e.spoken?.qwen3 ? `<p class="hint">Generalization of “${esc(best.best)}”: ${Object.values(best.generalization.voices || {}).map(g => `${esc(g.name)} ${pctS(g.bare)} bare / ${pctS(g.sentence)} in a sentence`).join(", ")}</p>` : ""}
+    <div class="row gap wrap" style="margin-top:12px"><button class="btn primary small save">Save <span class="ic"><i class="ph-light ph-check"></i></span></button>
+      <button class="btn ghost small imp" ${e.sample_url ? "" : "disabled"} title="Rerun the refine loop from your recording"><i class="ph-light ph-arrows-clockwise"></i>Improve match</button>
+      <button class="btn ghost small rer"><i class="ph-light ph-microphone"></i>Re-record</button><span class="grow"></span>
+      <button class="iconbtn danger del" aria-label="Delete ${esc(e.word)}"><i class="ph-light ph-trash"></i></button></div></article>`);
+  if (e.sample_url) $(".sample", card).append(html(`<span class="small faint">Your recording</span>`), player(e.sample_url, e.sample_duration, "your recording"));
+  const ov = { ...(e.spoken_voice || {}) };
+  const drawOv = () => { $(".ovr", card).innerHTML = Object.entries(ov).map(([vid, sp]) => `<div class="row gap" style="margin-top:6px"><span class="tag">${esc(voiceName(vid))}</span><input class="field" data-v="${esc(vid)}" value="${esc(sp)}"><button type="button" class="iconbtn rm" data-v="${esc(vid)}" aria-label="Remove override"><i class="ph-light ph-x"></i></button></div>`).join("") || `<p class="hint">None, every voice uses the engine spelling.</p>`;
+    $$(".ovr input", card).forEach(i => i.oninput = () => ov[i.dataset.v] = i.value); $$(".ovr .rm", card).forEach(b => b.onclick = () => { delete ov[b.dataset.v]; drawOv(); }); };
+  drawOv();
+  $(".addov", card).onclick = () => { const v = $(".ov", card).value; if (v && !(v in ov)) { ov[v] = e.spoken?.qwen3 || ""; drawOv(); } };
+  const cur = () => ({ word: e.word, case_sensitive: $(".cs", card).checked, enabled: $(".en", card).checked, spoken: Object.fromEntries($$(".sp [data-e]", card).map(i => [i.dataset.e, i.value])), spoken_voice: ov });
+  previewRow($(".prev", card), cur);
+  $(".save", card).onclick = guard(async () => { await api(`/api/lexicon/${e.id}`, { method: "PUT", body: cur() }); await loadLexicon(); renderWords(); toast(`${e.word} saved`); });
+  $(".en", card).onchange = $(".cs", card).onchange = $(".lx-lang", card).onchange = guard(async () => { await api(`/api/lexicon/${e.id}`, { method: "PUT", body: { enabled: $(".en", card).checked, case_sensitive: $(".cs", card).checked, lang: $(".lx-lang", card).value || null } }); await loadLexicon(); card._json = JSON.stringify(S.lexicon.find(x => x.id === e.id)); });
+  $(".imp", card).onclick = () => teachWizard({ entry: e, improve: true });
+  $(".rer", card).onclick = () => teachWizard({ entry: e });
+  $(".del", card).onclick = guard(async () => { if (!confirm(`Delete “${e.word}” and its recording?`)) return; await api(`/api/lexicon/${e.id}`, { method: "DELETE" }); await loadLexicon(); renderWords(); });
+  card._id = e.id; card._json = JSON.stringify(e);
+  return card;
 }
 /* Record one word: auto-stop after ~0.7 s of silence once speech started, max 5 s, live level meter. */
 function wordRecorder(el, onBlob) {
@@ -1983,6 +2072,7 @@ function showLearnResult(el, r, jobId, st, entry) {
 }
 
 /* Paints the slide-over from the shared poll (pollQueue); called without data it just asks for a fresh poll. */
+let queueHtml = "", qDrag = false, qSel = false;
 function renderQueue(q) {
   if (!q) { pollQueue(); return; }
   const el = $("#queueBody"), set = q.settings, now = Date.now() / 1000;
@@ -1993,7 +2083,9 @@ function renderQueue(q) {
       ${j.status === "running" ? `, ${dur(now - j.started)} elapsed, ~${dur(j.eta_s)} left` : j.status === "queued" ? `, done in ~${dur(j.eta_done_s)}` : j.finished && j.started ? `, took ${dur(j.finished - j.started)}` : ""}${j.error ? `, ${esc(j.error.slice(0, 120))}` : ""}</div></div>
       ${active && j.status === "queued" ? `<button class="iconbtn up" aria-label="Move up"><i class="ph-light ph-arrow-up"></i></button><button class="iconbtn down" aria-label="Move down"><i class="ph-light ph-arrow-down"></i></button><button class="iconbtn danger cx" aria-label="Cancel"><i class="ph-light ph-x"></i></button>` : ""}
       ${!active && ["error", "cancelled", "interrupted"].includes(j.status) ? `<button class="btn ghost small rt">Retry</button>` : ""}</li>`;
-  el.innerHTML = `<div class="panel-head"><h2>Queue, ${q.active.length} active${q.eta_total_s ? `, about ${dur(q.eta_total_s)}` : ""}</h2><button class="iconbtn close" aria-label="Close queue"><i class="ph-light ph-x"></i></button></div>
+  const ae = document.activeElement;
+  if (qDrag || qSel) return;  // a rebuild would break the drag or close the open select
+  const out = `<div class="panel-head"><h2>Queue, ${q.active.length} active${q.eta_total_s ? `, about ${dur(q.eta_total_s)}` : ""}</h2><button class="iconbtn close" aria-label="Close queue"><i class="ph-light ph-x"></i></button></div>
     <div class="row gap wrap"><button class="btn ghost small pz">${set.queue_paused ? `<i class="ph-light ph-play"></i>Resume` : `<i class="ph-light ph-pause"></i>Pause`}</button><button class="btn ghost small clr">Clear finished</button></div>
     ${set.queue_paused ? `<p class="hint warnline">Paused, the running item finishes, nothing new starts.</p>` : ""}
     <ol class="qlist act">${q.active.map(j => row(j, true)).join("") || `<li class="faint small">Nothing queued.</li>`}</ol>
@@ -2003,7 +2095,15 @@ function renderQueue(q) {
       <label class="check small"><input type="checkbox" data-s="unload_when_done" ${set.unload_when_done ? "checked" : ""}> Unload models when the queue finishes</label>
       <label class="check small"><input type="checkbox" data-s="notify" ${set.notify ? "checked" : ""}> macOS notification when the queue finishes</label>
       <label class="inline small" style="margin-top:8px">After a crash/restart, the running item is <select class="select" data-s="on_restart"><option value="requeue" ${set.on_restart === "requeue" ? "selected" : ""}>re-queued</option><option value="interrupted" ${set.on_restart === "interrupted" ? "selected" : ""}>marked interrupted</option></select></label>
-      <p class="hint">Real-time factor (compute s per audio s): ${Object.entries(q.rtf).map(([k, v]) => `${ENGINES[k] || k} ${v}`).join(", ")}</p></details>`;
+      <p class="hint">Real-time factor (compute s per audio s): ${Object.entries(q.rtf).map(([k, v]) => `${esc(ENGINES[k] || k)} ${v}`).join(", ")}</p></details>`;
+  if (out === queueHtml && el.firstChild) return;  // unchanged: keep the DOM
+  queueHtml = out;
+  // rebuilt (it is redrawn every 1.5 s while open): keep "Queue options" open and focus where it was
+  const open = $(".adv", el)?.open, li = el.contains(ae) && ae.closest(".qi");
+  const key = !el.contains(ae) ? null : (li ? `.qi[data-id="${li.dataset.id}"] ` : "") + (ae.dataset.s ? `[data-s="${ae.dataset.s}"]` : ae.classList.length ? "." + [...ae.classList].at(-1) : ae.tagName.toLowerCase());
+  el.innerHTML = out;
+  if (open) $(".adv", el).open = true;
+  if (key) $(key, el)?.focus();
   $(".close", el).onclick = () => toggleQueue(false);
   const ids = () => $$(".act .qi[draggable]", el).map(x => x.dataset.id);
   const reorder = guard(async list => { await api("/api/queue/reorder", { method: "POST", body: { ids: list } }); renderQueue(); });
@@ -2012,15 +2112,16 @@ function renderQueue(q) {
     if (up) up.onclick = () => { const a = ids(), i = a.indexOf(id); if (i > 0) { [a[i - 1], a[i]] = [a[i], a[i - 1]]; reorder(a); } };
     if (dn) dn.onclick = () => { const a = ids(), i = a.indexOf(id); if (i < a.length - 1) { [a[i + 1], a[i]] = [a[i], a[i + 1]]; reorder(a); } };
     if (cx) cx.onclick = guard(async () => { await api(`/api/jobs/${id}/cancel`, { method: "POST" }); renderQueue(); });
-    li.ondragstart = e => { e.dataTransfer.setData("text/plain", id); li.classList.add("drag"); };
-    li.ondragend = () => li.classList.remove("drag");
+    li.ondragstart = e => { qDrag = true; e.dataTransfer.setData("text/plain", id); li.classList.add("drag"); };
+    li.ondragend = () => { qDrag = false; li.classList.remove("drag"); };
     li.ondragover = e => e.preventDefault();
     li.ondrop = e => { e.preventDefault(); const from = e.dataTransfer.getData("text/plain"); if (from === id) return; const a = ids().filter(x => x !== from); a.splice(a.indexOf(id), 0, from); reorder(a); };
   });
   $$(".qi .rt", el).forEach(b => b.onclick = guard(async () => { const j = await api(`/api/queue/${b.closest(".qi").dataset.id}/retry`, { method: "POST" }); if (j.kind === "clip") trackClip(j); renderQueue(); }));
   $(".pz", el).onclick = guard(async () => { await api("/api/queue/settings", { method: "POST", body: { queue_paused: !set.queue_paused } }); renderQueue(); loadStatus(); });
   $(".clr", el).onclick = guard(async () => { await api("/api/queue/clear", { method: "POST" }); renderQueue(); });
-  $$("[data-s]", el).forEach(x => x.onchange = guard(async () => { await api("/api/queue/settings", { method: "POST", body: { [x.dataset.s]: x.type === "checkbox" ? x.checked : x.value } }); renderQueue(); }));
+  $$("select[data-s]", el).forEach(x => { x.onmousedown = () => qSel = true; x.onblur = () => qSel = false; });  // its popup may be open
+  $$("[data-s]", el).forEach(x => x.onchange = guard(async () => { qSel = false; await api("/api/queue/settings", { method: "POST", body: { [x.dataset.s]: x.type === "checkbox" ? x.checked : x.value } }); renderQueue(); }));
 }
 /* ---------------- modal ---------------- */
 function openModal(content) {
@@ -2324,7 +2425,7 @@ function paletteActions() {
     A("Go to Projects", "ph-folders", () => location.hash = "projects"), A("Go to Studio", "ph-microphone-stage", () => location.hash = "studio"),
     A("Go to Voices", "ph-users-three", () => location.hash = "voices"), A("Go to Pronunciation", "ph-ear", () => location.hash = "words"),
     A("Go to Settings", "ph-gear-six", () => location.hash = "settings"), A("Create voice", "ph-plus", () => location.hash = "voices/create"),
-    A("New project", "ph-file-plus", () => { localStorage.removeItem("lastProject"); S.project = null; location.hash = "studio"; showComposer(null); }),
+    A("New project", "ph-file-plus", async () => { await flushSave(); localStorage.removeItem("lastProject"); S.project = null; location.hash = "studio"; showComposer(null); }),
     A("Quick take", "ph-lightning", () => openPanel("quick")), A("Open queue", "ph-stack", () => openPanel("queue")), A("Show job monitor", "ph-pulse", () => setMon("card")), A("Open history", "ph-clock-counter-clockwise", () => openPanel("history")),
     A("Teach a word", "ph-microphone", () => teachWizard()),
     ...THEMES.map(t => A(`Theme: ${THEME_NAMES[t]}`, "ph-circle-half", () => applyTheme(t))),
@@ -2392,7 +2493,7 @@ function initKeys() {
     const cs = S.project.clips, i = cs.findIndex(c => c.id === S.sel);
     if (["j", "ArrowDown"].includes(e.key) && i < cs.length - 1) { e.preventDefault(); select(cs[i + 1].id, { scroll: true }); }
     else if (["k", "ArrowUp"].includes(e.key) && i > 0) { e.preventDefault(); select(cs[i - 1].id, { scroll: true }); }
-    else if (e.key === " " && !e.target.closest("button, a")) { const t = activeTake(cur()); if (t) { e.preventDefault(); toggle(t.url, $("#inspector .player")); } }
+    else if (e.key === " " && !e.target.closest("button, a, summary, [tabindex]")) { const t = activeTake(cur()); if (t) { e.preventDefault(); toggle(t.url, $("#inspector .player")); } }
   });
 }
 
@@ -2444,7 +2545,7 @@ async function route() {
   initStudio(); initQuick(); initKeys();
   $("#teachBtn").onclick = () => teachWizard();
   $("#lexImport").onchange = guard(async e => { const f = e.target.files[0]; e.target.value = ""; if (f) await lexImport(f); });
-  $("#projNew").onclick = () => { localStorage.removeItem("lastProject"); S.project = null; location.hash = "studio"; showComposer(null); };
+  $("#projNew").onclick = guard(async () => { await flushSave(); localStorage.removeItem("lastProject"); S.project = null; location.hash = "studio"; showComposer(null); });
   let pst = null; $("#projSearch").oninput = () => { clearTimeout(pst); pst = setTimeout(guard(renderProjects), 250); };
   $("#histSearch").oninput = () => { clearTimeout(pst); pst = setTimeout(guard(renderHistory), 300); };
   seg($("#histKind"), "all", v => { S.histKind = v; guard(renderHistory)(); });

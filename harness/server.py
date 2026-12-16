@@ -19,7 +19,7 @@ import traceback
 import uuid
 import zipfile
 import zlib
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, closing
 from pathlib import Path
 
 import httpx
@@ -28,16 +28,16 @@ import soundfile as sf
 from fastapi import Body, FastAPI, HTTPException, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
+from starlette.background import BackgroundTask
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 ROOT = Path(__file__).resolve().parent
-DATA = ROOT / "data"
+DATA = Path(os.environ.get("HUSH_DATA_DIR", ROOT / "data")).resolve()  # override for checks and a scratch server
 VOICES = DATA / "voices"
-PROJECTS = DATA / "projects"
 UPLOADS = DATA / "uploads"
 TMP = DATA / "tmp"
-OUTPUTS = ROOT / "outputs"
-for d in (VOICES, PROJECTS, UPLOADS, TMP, OUTPUTS):
+OUTPUTS = Path(os.environ.get("HUSH_OUTPUTS_DIR", ROOT / "outputs")).resolve()
+for d in (VOICES, UPLOADS, TMP, OUTPUTS):
     d.mkdir(parents=True, exist_ok=True)
 
 MODEL_DIR = Path(os.environ.get("OMNIVOICE_MODEL", ROOT.parent / "OmniVoice" / "model"))
@@ -45,7 +45,6 @@ DRAMABOX_URL = os.environ.get("DRAMABOX_URL", "http://127.0.0.1:7862")
 DRAMABOX_SCRIPT = ROOT.parent / "DreamBox" / "run_worker.sh"
 QWEN3_URL = os.environ.get("QWEN3_URL", "http://127.0.0.1:7863")
 QWEN3_SCRIPT = ROOT.parent / "Qwen3TTS" / "run_worker.sh"
-SETTINGS = DATA / "settings.json"
 SR = 24000
 MAX_UPLOAD = 25 * 1024 * 1024
 AUDIO_EXT = {".wav", ".mp3", ".m4a", ".webm", ".ogg", ".flac", ".aac", ".mp4", ".opus"}
@@ -187,25 +186,6 @@ def db_backup():
 def init_db():
     c = sqlite3.connect(DB_PATH)
     c.execute("PRAGMA journal_mode=WAL")
-    has_takes = c.execute("SELECT 1 FROM sqlite_master WHERE name='takes'").fetchone()
-    cols = [r[1] for r in c.execute("PRAGMA table_info(takes)")]
-    jcols = [r[1] for r in c.execute("PRAGMA table_info(jobs)")]
-    c.close()
-    if has_takes and "fp" not in cols:  # phase 2 migration (idempotent): back up first, then add the column
-        print("migration: backup ->", db_backup()["path"], flush=True)
-        c = sqlite3.connect(DB_PATH)
-        with c:
-            c.execute("ALTER TABLE takes ADD COLUMN fp TEXT")
-        c.close()
-    jmiss = [x for x in ("progress REAL", "log TEXT", "error_detail TEXT") if jcols and x.split()[0] not in jcols]
-    if jmiss:  # job monitor migration (idempotent): per-job progress, step log, full traceback
-        print("migration: backup ->", db_backup()["path"], flush=True)
-        c = sqlite3.connect(DB_PATH)
-        with c:
-            for x in jmiss:
-                c.execute(f"ALTER TABLE jobs ADD COLUMN {x}")
-        c.close()
-    c = sqlite3.connect(DB_PATH)
     c.executescript(SCHEMA + "CREATE INDEX IF NOT EXISTS takes_fp ON takes(fp);")
     c.close()
 
@@ -691,9 +671,8 @@ def dramabox_generate(prompt, out_path, voice_ref, params, job=None):
 
 
 # ---------------------------------------------------------------- analysis + quality check
-_ONES = "zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen " \
-        "seventeen eighteen nineteen".split()
-_TENS = "_ _ twenty thirty forty fifty sixty seventy eighty ninety".split()
+_O = "zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen".split()
+_T = "_ _ twenty thirty forty fifty sixty seventy eighty ninety".split()
 SOUND_WORDS = re.compile(r"^(?:(?:ha|he|hi)h?){2,}h?$|^m+$|^hm+$|^mm+h?m*$|^u+gh+$|^a+h+$|^o+h+$|^aw+$|^pff+t?$|^shh+$")
 
 
@@ -701,7 +680,7 @@ def _num(w):
     if not w.isdigit() or len(w) > 2:
         return [w]
     n = int(w)
-    return [_ONES[n]] if n < 20 else [_TENS[n // 10]] + ([_ONES[n % 10]] if n % 10 else [])
+    return [_O[n]] if n < 20 else [_T[n // 10]] + ([_O[n % 10]] if n % 10 else [])
 
 
 def norm_words(s):
@@ -710,11 +689,11 @@ def norm_words(s):
     return [x for w in words for x in _num(w.strip("'")) if x and not SOUND_WORDS.match(x)]
 
 
-def wer(ref, hyp, lex=()):
-    """Word error rate. lex: normalized lexicon words — such a word in ref matches any 1–3 transcript words at no
-    cost, because Whisper writes a taught word as whatever it hears ("Etas", "E-TAS", "Ask Mo")."""
-    r, h = norm_words(ref), norm_words(hyp)
-    flex = [w in lex or re.sub(r"'?s'?$", "", w) in lex for w in r]
+def wer(ref, hyp, lex=(), lang="en"):
+    """Word error rate (Chinese: character error rate). lex: normalized lexicon words — such a word in ref matches any
+    1–3 transcript words at no cost, because Whisper writes a taught word as whatever it hears ("Etas", "Ask Mo")."""
+    r, h = (units(ref, "zh"), units(hyp, "zh")) if lang == "zh" else (norm_words(ref), norm_words(hyp))
+    flex = [lang != "zh" and (w in lex or re.sub(r"'?s'?$", "", w) in lex) for w in r]
     prev = list(range(len(h) + 1))
     for i, rw in enumerate(r, 1):
         cur = [i] + [0] * len(h)
@@ -746,7 +725,7 @@ def qc_take(path, intended, normalized=False, lang="en"):
         if r is None:
             return None
         t = r["text"]
-        w = wer_l(intended, normalize_en(t) if normalized and lang != "zh" else t, lex_tokens(), lang)
+        w = wer(intended, normalize_en(t) if normalized and lang != "zh" else t, lex_tokens(), lang)
         return {"wer": w, "transcript": t, "flag": w > QC_WER, **({"unit": "char"} if lang == "zh" else {}),
                 **({"words": r["words"]} if r.get("words") else {})}
     except Exception as e:
@@ -1281,14 +1260,7 @@ def pron_check(path, hits):
     return {"phonemes": "".join(ph), "words": out}
 
 
-# ---------------------------------------------------------------- settings + AI director (Gemma in DramaBox)
-def get_settings():
-    s = {"director": "gemma"}  # Gemma 3 12B (bundled with DramaBox) is the only director
-    if SETTINGS.exists():
-        s.update(read_json(SETTINGS))
-    return s
-
-
+# ---------------------------------------------------------------- AI director (Gemma in DramaBox)
 def director_chat(messages, json_mode=False, max_new_tokens=700, temperature=0.6):
     """Returns (text, source). Always Gemma 3 12B inside the DramaBox worker (auto-starts/loads it)."""
     DBOX.ensure()
@@ -1411,33 +1383,6 @@ def direct_omni(text, emotion, arc="", voice=None):
                               f"Emotion / delivery: {emotion}." + (f" Emotional arc: {arc}." if arc else "") +
                               f"\n\nPassage:\n{text}"}], voice), temperature=0.4, max_new_tokens=600)
     return {"result": out.strip().strip("`").strip(), "source": src}
-
-
-PROFILE_SYSTEM = """You design voice profiles for a narration studio. The user gives a loose idea. Unless the idea says otherwise the speaker is a young adult American woman (early twenties). Return ONE JSON object with exactly these keys:
-"name": a short memorable first name,
-"qwen3_description": 40-80 words for a voice-design TTS model: age, American accent, timbre (warm/husky/airy/bright...), pitch, pace (relaxed, unhurried), natural breaths, pauses, little laughs or sighs where fitting, emotional colour, and "not like a narrator" unless narration is the idea,
-"dramabox_description": one sentence like "A young American woman in her early twenties with a warm, slightly husky voice",
-"reference_script": 26-34 spoken words (10-12 seconds) the voice reads as its reference: include an ellipsis pause "...", a question, a breath point, a soft laugh written as "haha" or a smile moment, mixed short and long sentences. Only words that are spoken: no brackets, no parentheses, no stage directions,
-"preview_line": 6-10 spoken words introducing the voice by name, e.g. "Hey... I'm Nova. Let's tell your story.",
-"tags": 3-5 lowercase tags."""
-
-
-def voice_profile(idea, voice=None):
-    raw, src = director_chat(with_character([{"role": "system", "content": PROFILE_SYSTEM},
-                                             {"role": "user", "content": f"Idea: {idea}"}], voice), json_mode=True,
-                             temperature=0.7, max_new_tokens=500)
-    p = parse_json(raw)
-    strip = lambda s: re.sub(r"\s+", " ", re.sub(r"[\(\[\*][^\)\]\*]*[\)\]\*]", "", str(s or ""))).strip()
-    name = strip(p.get("name")).split()[0][:24] if strip(p.get("name")) else "Nova"
-    out = {"name": name,
-           "qwen3_description": strip(p.get("qwen3_description"))[:700],
-           "dramabox_description": strip(p.get("dramabox_description")).rstrip(".")[:240],
-           "reference_script": strip(p.get("reference_script"))[:400] or REF_SENTENCE,
-           "preview_line": strip(p.get("preview_line"))[:120] or f"Hey... I'm {name}. Let's tell your story.",
-           "tags": [str(t).strip().lower()[:20] for t in (p.get("tags") or []) if str(t).strip()][:6]}
-    n = len(out["reference_script"].split())
-    warn = None if 20 <= n <= 40 else f"reference_script has {n} words (aim for 26 to 34 for ~10 to 12 s)"
-    return {"profile": out, "source": src, "warning": warn, "raw": raw[:2000]}
 
 
 TUNE_SYSTEM = """You are a TTS tuning assistant. You get the engine, its current settings, an automatic analysis of the latest take and the user's feedback. Propose the smallest set of changes that addresses the feedback. Return ONE JSON object:
@@ -2056,16 +2001,20 @@ def get_project(pid, c=None):
                 takes.setdefault(t["clip_id"], []).append(d)
         clips = [{**json.loads(r["data"]), "id": r["id"], "active": r["active"], "takes": takes.get(r["id"], [])}
                  for r in c.execute("SELECT * FROM clips WHERE project_id=? ORDER BY pos", (pid,))]
-        return {**json.loads(row["data"] or "{}"), "id": row["id"], "name": row["name"], "created": row["created"],
+        return {"rev": 0, **json.loads(row["data"] or "{}"), "id": row["id"], "name": row["name"], "created": row["created"],
                 "updated": row["updated"], "clips": clips}
     finally:
         if own:
             c.close()
 
 
-def put_project(pr, c=None):
-    """Write the whole project in ONE transaction: project row, clip order/settings, active takes, new takes."""
+def put_project(pr, c=None, bump=False):
+    """Write the whole project in ONE transaction: project row, clip order/settings, active takes, new takes.
+    rev is server-owned: kept as stored (never taken from pr, so an internal write can't roll it back); bump=True
+    only for saves from the page (save_project, rename_project), which the page checks against for two-tab edits."""
     def run(c):
+        row = c.execute("SELECT json_extract(data, '$.rev') FROM projects WHERE id=?", (pr["id"],)).fetchone()
+        pr["rev"] = ((row[0] or 0) if row else 0) + bump
         c.execute("INSERT INTO projects(id, name, created, updated, data) VALUES(?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET "
                   "name=excluded.name, updated=excluded.updated, data=excluded.data",
                   (pr["id"], pr["name"], pr.get("created"), pr.get("updated"),
@@ -2076,11 +2025,7 @@ def put_project(pr, c=None):
                       (pr["id"], cl["id"], i, cl.get("active"), json.dumps(
                           {k: v for k, v in cl.items() if k not in ("id", "active", "takes")}, ensure_ascii=False)))
             for t in cl.get("takes", []):
-                t = {k: v for k, v in t.items() if k not in ("url", "stale")}
-                c.execute("INSERT INTO takes(kind, project_id, clip_id, id, file, created, data, fp) VALUES('studio',?,?,?,?,?,?,?) "
-                          "ON CONFLICT(project_id, id) DO UPDATE SET data=excluded.data, clip_id=excluded.clip_id, fp=excluded.fp",
-                          (pr["id"], cl["id"], t["id"], f"{pr['id']}/takes/{t['file']}", t.get("created"),
-                           json.dumps(t, ensure_ascii=False), t.get("fp")))
+                put_take(c, pr["id"], cl["id"], t)
     if c is not None:
         return run(c)
     c = db()
@@ -2091,22 +2036,11 @@ def put_project(pr, c=None):
         c.close()
 
 
-def migrate_json():
-    """One-time, idempotent: data/projects/*.json -> SQLite, then rename to *.json.bak (voices stay JSON files)."""
-    for p in sorted(PROJECTS.glob("*.json")):
-        pr = read_json(p)
-        if not dbq("SELECT 1 FROM projects WHERE id=?", (pr["id"],)):
-            put_project(pr)
-            n_db = dbq("SELECT (SELECT count(*) FROM clips WHERE project_id=?) a, (SELECT count(*) FROM takes WHERE project_id=?) b",
-                       (pr["id"], pr["id"]))[0]
-            n_js = (len(pr["clips"]), sum(len(c.get("takes", [])) for c in pr["clips"]))
-            if (n_db["a"], n_db["b"]) != n_js:
-                raise RuntimeError(f"migration mismatch for {pr['id']}: json {n_js} vs db {tuple(n_db)}")
-            print(f"migrated project {pr['id']}: {n_js[0]} clips, {n_js[1]} takes", flush=True)
-        os.replace(p, p.with_suffix(".json.bak"))
-
-
-migrate_json()
+def put_take(c, pid, cid, t):
+    t = {k: v for k, v in t.items() if k not in ("url", "stale")}
+    c.execute("INSERT INTO takes(kind, project_id, clip_id, id, file, created, data, fp) VALUES('studio',?,?,?,?,?,?,?) "
+              "ON CONFLICT(project_id, id) DO UPDATE SET data=excluded.data, clip_id=excluded.clip_id, fp=excluded.fp",
+              (pid, cid, t["id"], f"{pid}/takes/{t['file']}", t.get("created"), json.dumps(t, ensure_ascii=False), t.get("fp")))
 
 
 def new_clip(text="", **kw):
@@ -2169,7 +2103,7 @@ def project_summary(pr):
             "clips": len(pr["clips"]), "generated": sum(1 for _, t in actives if t),
             "duration": round(sum((t or {}).get("duration") or 0 for _, t in actives), 2),
             "engines": sorted({t.get("engine") for c in pr["clips"] for t in c.get("takes", []) if t.get("engine")}),
-            "speakers": sorted(pr.get("speakers") or {}), "video": bool(pr.get("video")),
+            "speakers": sorted(pr.get("speakers") or {}), "video": bool(pr.get("video")), "rev": pr.get("rev", 0),
             "stale": sum(1 for c, t in actives if is_stale(c, t, clip_fp(c, None, pr.get("normalize"), lang=clip_lang(c, pr))))}
 
 
@@ -2280,13 +2214,16 @@ def generate_clip_job(pid, cid, reseed=False, draft=False):
         take["warnings"] = quality(out)
         with _lock:
             pr = get_project(pid)
-            for i, c in enumerate(pr["clips"]):
-                if c["id"] == cid:
-                    c.setdefault("takes", []).append(take)
-                    c["active"] = tid
-                    shutil.copyfile(out, OUTPUTS / pid / clip_filename(i, c))
-            pr["updated"] = time.time()
-            put_project(pr)
+            i, c = next(((i, c) for i, c in enumerate(pr["clips"]) if c["id"] == cid), (None, None))
+            if c is None:  # line deleted while rendering: keep the take, so undoing the delete brings it back
+                with closing(db()) as con, con:
+                    put_take(con, pid, cid, take)
+            else:
+                c.setdefault("takes", []).append(take)
+                c["active"] = tid
+                shutil.copyfile(out, OUTPUTS / pid / clip_filename(i, c))
+                pr["updated"] = time.time()
+                put_project(pr)
         return {**take, "url": url_for(out)}
     return run
 
@@ -2306,7 +2243,7 @@ def materialize(pr):
         keep.append(d / name)
     skipped = [i + 1 for i, c in enumerate(pr["clips"]) if not (active_take(c) and take_path(pr["id"], active_take(c)).exists())]
     for f in d.glob("[0-9][0-9]_*.wav"):
-        if f not in keep:
+        if f not in keep and not f.name.startswith(f"{pr['id']}_"):  # project "12": 12_full.wav is the joined export
             f.unlink()
     return keep, skipped
 
@@ -2466,10 +2403,12 @@ def voice_token(v, engine, mode):
     return None
 
 
-def clip_fp(c, entries=None, normalize=False, v1=False, lang=None):
+def clip_fp(c, entries=None, normalize=False, legacy=False, lang=None):
     """Fingerprint of what generating this clip now would produce: text (+ the lexicon spellings of the words it
     hits), engine, mode, voice (+ the voice fields the engine reads, see voice_token), delivery, effective style,
-    other params, pinned seed, normalization. v1: the formula before voice_token (only for the one-time restamp)."""
+    other params, pinned seed, normalization. Lexicon hits are found the way render() applies the lexicon (per
+    segment, normalized, never inside [[TERM|say]]; a DramaBox scene prompt: its quoted words).
+    legacy: the formula before that (hits from the plain text), only for the one-time restamp_fps()."""
     engine, mode, vid = c.get("engine") or DEFAULT_ENGINE, c.get("mode") or "voice", c.get("voice_id")
     try:
         v = get_voice(vid) if vid and re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,80}", vid) else {}
@@ -2479,7 +2418,13 @@ def clip_fp(c, entries=None, normalize=False, v1=False, lang=None):
     es = lex_entries(True) if entries is None else entries
     text = c.get("text") or ""
     lang = lang or clip_lang(c)
-    _, hits = apply_lexicon(parse_markup(text)["plain"], engine, es, vid, lang)
+    if legacy:
+        _, hits = apply_lexicon(parse_markup(text)["plain"], engine, es, vid, lang)
+    elif engine == "dramabox" and (c.get("db_prompt") or "").strip():
+        hits = lex_quoted(c["db_prompt"].strip(), es, vid)[1]
+    else:
+        hits = {h for sg in parse_markup(text)["segments"]
+                for h in engine_text(sg["text"], engine, vid, es, bool(normalize) and lang == "en", lang)[1]}
     lexv = {e["word"]: lex_spoken(e, engine, vid) for e in es if e["word"] in hits}
     d = {"t": text, "e": engine, "m": mode, "v": vid, "lex": lexv, "n": bool(normalize),
          "st": clean_style({**(v.get("style") or {}), **(c.get("style") or {})}),
@@ -2490,7 +2435,7 @@ def clip_fp(c, entries=None, normalize=False, v1=False, lang=None):
         d["i"] = (c.get("instruct") or "").strip()
     if engine == "omnivoice":
         d.update(sp=c.get("speed"), up=c.get("upload_id"), rt=c.get("ref_text"))
-    if not v1 and (vt := voice_token(v, engine, mode)):
+    if vt := voice_token(v, engine, mode):
         d["vt"] = vt
     if lang != "en":  # English stays out, so fingerprints from before languages existed still match
         d["lang"] = lang
@@ -2538,8 +2483,6 @@ def clean_script(text):
     return {"text": s.strip(), "changes": changes}
 
 
-_O = "zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen".split()
-_T = "_ _ twenty thirty forty fifty sixty seventy eighty ninety".split()
 _ORD = {"one": "first", "two": "second", "three": "third", "five": "fifth", "eight": "eighth", "nine": "ninth", "twelve": "twelfth"}
 
 
@@ -2625,18 +2568,10 @@ def normalize_en(s):
 
 
 # ---------------------------------------------------------------- audio helpers (numpy, 24 kHz mono float32)
-def frame_db(a, hop):
-    n = len(a) // hop
-    if n == 0:
-        return np.array([-120.0])
-    f = a[: n * hop].reshape(n, hop)
-    return 20 * np.log10(np.sqrt((f.astype(np.float64) ** 2).mean(axis=1)) + 1e-9)
-
-
 def speech_mask(a, rel=40.0):
     """10 ms frames louder than (loudest frame - rel dB), floor -70 dBFS."""
     hop = SR // 100
-    db = frame_db(a, hop)
+    db = frames_db(a, SR, 0.01) if len(a) >= hop else np.array([-120.0])
     return db > max(db.max() - rel, -70.0), hop
 
 
@@ -3279,30 +3214,6 @@ def estimate(text, engine, voice_id=None, target=None, cps=None, lang=None):
             "n_takes": cps["n"].get(key, 0), "ratio": ratio, "fit": status, "chars": len(mk["plain"])}
 
 
-def pace_eval(samples=None):
-    """Honest error of the per-voice pace: in-sample (the median includes the take) vs held-out (leave one out), as
-    median absolute % error of the predicted rate, only for voice+engine+language groups with >= 6 takes."""
-    S_ = pace_samples() if samples is None else samples
-    groups = {}
-    for k, e, x in S_:
-        groups.setdefault(k, []).append(x)
-    ins, held, eng_err = [], [], []
-    for k, xs in groups.items():
-        if len(xs) < PACE_MIN_TAKES + 1:
-            continue
-        med = float(np.median(xs))
-        engine_all = [x for kk, e, x in S_ if e == "|".join(k.split("|")[1:])]
-        for i, x in enumerate(xs):
-            ins.append(abs(med - x) / x)
-            held.append(abs(float(np.median(xs[:i] + xs[i + 1:])) - x) / x)
-            rest = list(engine_all)
-            rest.remove(x)
-            eng_err.append(abs(float(np.median(rest)) - x) / x)
-    pct = lambda v: round(100 * float(np.median(v)), 1) if v else None
-    return {"takes": len(ins), "groups": sum(len(v) >= PACE_MIN_TAKES + 1 for v in groups.values()),
-            "in_sample_pct": pct(ins), "held_out_pct": pct(held), "engine_wide_held_out_pct": pct(eng_err)}
-
-
 def plan_items(pr, body=None):
     """What a bulk generate would do per clip: generate / reuse (active take still matches) / switch (an older take
     of the clip matches the current fingerprint)."""
@@ -3386,22 +3297,22 @@ MAX_VIDEO = 1024 * 1024 * 1024
 
 
 def restamp_fps():
-    """One-time (kv flag) upgrade to the voice-aware fingerprint: a take stamped with the old formula that is fresh
-    under it gets the new fp, so the upgrade alone never turns a fresh take stale. Returns the number restamped."""
-    if kv_get("fp_v2_restamped"):
+    """One-time (kv flag) upgrade to the current fingerprint formula: a take stamped with the legacy formula that is
+    fresh under it gets the new fp, so the upgrade alone never turns a fresh take stale. Soft-deleted takes of a
+    clip too (undo brings them back). Returns the number restamped."""
+    if kv_get("fp_v3_restamped"):
         return 0
     es, n = lex_entries(True), 0
-    with _lock:
+    with _lock, closing(db()) as con, con:
         for r in dbq("SELECT id FROM projects"):
-            pr, changed = get_project(r["id"]), False
+            pr = get_project(r["id"], con)
             for c in pr["clips"]:
-                old, new = clip_fp(c, es, pr.get("normalize"), v1=True), clip_fp(c, es, pr.get("normalize"))
-                for t in c.get("takes", []):
-                    if old != new and t.get("fp") == old:
-                        t["fp"], changed, n = new, True, n + 1
-            if changed:
-                put_project(pr)
-    kv_set("fp_v2_restamped", True)
+                lang = clip_lang(c, pr)
+                old, new = clip_fp(c, es, pr.get("normalize"), True, lang), clip_fp(c, es, pr.get("normalize"), lang=lang)
+                if old != new:
+                    n += con.execute("UPDATE takes SET fp=?, data=json_set(data, '$.fp', ?) WHERE project_id=? AND clip_id=? "
+                                     "AND fp=?", (new, new, pr["id"], c["id"], old)).rowcount
+    kv_set("fp_v3_restamped", True)
     return n
 
 
@@ -3461,7 +3372,6 @@ def status():
                       "device": getattr(Omni, "device", None), "asr_loaded": Omni.asr_loaded},
         "qwen3": worker_status(QWEN),
         "dramabox": worker_status(DBOX),
-        "settings": get_settings(),
         "normalize_available": normalize_available(),
         "queue": dbq("SELECT count(*) n FROM jobs WHERE status IN ('queued','running')")[0]["n"],
         "queue_paused": kv_get("queue_paused", False),
@@ -3481,19 +3391,6 @@ def meta():
                              "fade_duration": 0.1, "audio_chunk_duration": 15.0, "audio_chunk_threshold": 30.0},
             "db_defaults": {k: v[3] for k, v in DB_PARAMS.items()},
             "qwen_params": spec(QWEN_PARAMS), "db_params": spec(DB_PARAMS)}
-
-
-# --- settings
-@app.get("/api/settings")
-def settings_get():
-    return get_settings()
-
-
-@app.put("/api/settings")
-def settings_put(body: dict = Body(...)):
-    s = get_settings()
-    write_json(SETTINGS, s)
-    return s
 
 
 # --- model manager
@@ -3980,7 +3877,7 @@ def download(src: str, fmt: str = "wav", kbps: int = 192, name: str = ""):
     if fmt != "mp3":
         return FileResponse(p, media_type="audio/wav", filename=f"{stem}.wav")
     out = to_mp3(p, TMP / f"dl_{uuid.uuid4().hex[:8]}.mp3", kbps)
-    return FileResponse(out, media_type="audio/mpeg", filename=f"{stem}.mp3")
+    return FileResponse(out, media_type="audio/mpeg", filename=f"{stem}.mp3", background=BackgroundTask(out.unlink, missing_ok=True))
 
 
 # --- projects
@@ -4063,7 +3960,7 @@ def rename_project(pid: str, body: dict = Body(...)):
         pr = get_project(pid)
         pr["name"] = (str(body.get("name") or "").strip() or pr["name"])[:80]
         pr["updated"] = time.time()
-        put_project(pr)
+        put_project(pr, bump=True)
     return project_summary(pr)
 
 
@@ -4111,7 +4008,7 @@ def import_take(pid: str, body: dict = Body(...)):
         c["active"] = tid
         pr["clips"].append(c)
         pr["updated"] = time.time()
-        put_project(pr)
+        put_project(pr, bump=True)  # adds a line, so an older copy in another tab must not overwrite it
     return project_public(pr)
 
 
@@ -4130,6 +4027,8 @@ def save_project(pid: str, body: dict = Body(...)):
     """Client owns clip settings/order; server owns takes (so a save never drops a take generated meanwhile)."""
     with _lock:
         pr = get_project(pid)
+        if body.get("rev") is not None and body["rev"] != pr["rev"]:
+            raise HTTPException(409, "This project was changed in another tab. Reload to see the latest version.")
         old = {c["id"]: c for c in pr["clips"]}
         clips, seen = [], set()
         for c in body.get("clips", []):
@@ -4158,7 +4057,7 @@ def save_project(pid: str, body: dict = Body(...)):
                             if v is None or isinstance(v, str)},
                   clips=clips, updated=time.time())
         pr.update(clean_proj_settings({**{k: pr.get(k, d) for k, (d, _) in PROJ_SETTINGS.items()}, **body}))
-        put_project(pr)
+        put_project(pr, bump=True)
     return project_public(pr)
 
 
@@ -4372,15 +4271,6 @@ def direct_all_ep(pid: str, body: dict = Body(default={})):
     return _director(direct_all, get_project(pid), (body.get("intent") or "").strip())
 
 
-@app.post("/api/director/voice_profile")
-def voice_profile_ep(body: dict = Body(...)):
-    idea = (body.get("idea") or "").strip()
-    if not idea:
-        raise HTTPException(400, "describe the idea first")
-    vid = body.get("voice_id")
-    return _director(voice_profile, idea[:400], get_voice(vid) if vid else None)
-
-
 @app.post("/api/projects/{pid}/clips/{cid}/tune")
 def tune(pid: str, cid: str, body: dict = Body(...)):
     fb = (body.get("feedback") or "").strip()
@@ -4536,7 +4426,9 @@ def lex_learn_from(e, body):
     if not body.get("learn_job"):
         return
     j = get_job(safe_id(body["learn_job"]))
-    if not j or j["kind"] != "learn" or j["status"] != "done":
+    if not j:  # the run was cleared from the queue: keep the chosen spellings, just without the run's details
+        return
+    if j["kind"] != "learn" or j["status"] != "done":
         raise HTTPException(400, "learn run not found")
     r = j["result"]
     e["learn"] = {"job": j["id"], "at": time.time(), "sample_phonemes": r.get("sample_phonemes"),
@@ -4702,12 +4594,6 @@ def normalize_ep(body: dict = Body(...)):
     return {"text": normalize_en(str(body.get("text") or "")[:20000])}
 
 
-@app.post("/api/estimate")
-def estimate_ep(body: dict = Body(...)):
-    cps = cps_table()
-    return [estimate(x.get("text"), x.get("engine"), x.get("voice_id"), x.get("target"), cps) for x in (body.get("items") or [])[:500]]
-
-
 @app.post("/api/projects/{pid}/plan")
 def plan_ep(pid: str, body: dict = Body(default={})):
     """Plan before run: generate N, reuse M, K won't fit, ETA from each engine's measured real-time factor."""
@@ -4733,12 +4619,6 @@ def plan_ep(pid: str, body: dict = Body(default={})):
 
 def fmt_s(s):
     return f"{int(s // 60)} min {int(s % 60)} s" if s >= 60 else f"{int(s)} s"
-
-
-@app.get("/api/pace/eval")
-def pace_eval_ep():
-    """Per-voice pace estimates: in-sample vs held-out error vs the engine-wide rate."""
-    return pace_eval()
 
 
 @app.post("/api/projects/{pid}/fit")
@@ -4840,21 +4720,32 @@ async def video_upload(pid: str, file: UploadFile):
     pr = get_project(pid)
     tok = uuid.uuid4().hex[:8]
     tmp = VIDEOS / f"{safe_id(pid)}-{tok}.part"
-    ext = await save_upload(file, tmp, MAX_VIDEO, VIDEO_EXT)
-    info = ffprobe(tmp)
-    v = [s for s in info.get("streams", []) if s.get("codec_type") == "video" and s.get("disposition", {}).get("attached_pic") != 1]
-    if not v:
-        tmp.unlink(missing_ok=True)
-        raise HTTPException(400, "no video stream found in that file")
-    dst = tmp.with_suffix(ext)
-    os.replace(tmp, dst)
-    old = pr.get("video")
-    with _lock:
-        pr = get_project(pid)
-        pr["video"] = {"file": dst.name, "name": Path(file.filename).name[:120], "duration": round(float(info["format"]["duration"]), 3),
-                       "codec": v[0].get("codec_name"), "width": v[0].get("width"), "height": v[0].get("height"),
-                       "has_audio": any(s.get("codec_type") == "audio" for s in info.get("streams", []))}
-        put_project(pr)
+    dst = tmp  # whatever exists at this path is removed on any failure: never an orphan in data/video
+    try:
+        ext = await save_upload(file, tmp, MAX_VIDEO, VIDEO_EXT)
+        info = ffprobe(tmp)
+        v = [s for s in info.get("streams", []) if s.get("codec_type") == "video" and s.get("disposition", {}).get("attached_pic") != 1]
+        if not v:
+            raise HTTPException(400, "no video stream found in that file")
+        try:
+            dur = float((info.get("format") or {}).get("duration"))
+        except (TypeError, ValueError):
+            dur = 0.0
+        if not 0 < dur < float("inf"):  # NaN fails too
+            raise HTTPException(400, "This video has no duration in its header (common for browser screen recordings). "
+                                     "Remux it first: ffmpeg -i in.webm -c copy out.webm")
+        dst = tmp.with_suffix(ext)
+        os.replace(tmp, dst)
+        with _lock:
+            pr = get_project(pid)
+            old = pr.get("video")
+            pr["video"] = {"file": dst.name, "name": Path(file.filename).name[:120], "duration": round(dur, 3),
+                           "codec": v[0].get("codec_name"), "width": v[0].get("width"), "height": v[0].get("height"),
+                           "has_audio": any(s.get("codec_type") == "audio" for s in info.get("streams", []))}
+            put_project(pr)
+    except BaseException:
+        dst.unlink(missing_ok=True)
+        raise
     if old and old.get("file") != dst.name:
         (VIDEOS / old["file"]).unlink(missing_ok=True)
     return video_public(pr)
@@ -5346,21 +5237,7 @@ def script_prefix(script, heard, lang="en"):
                 break
             out.append(t)
         pre = " ".join(out)
-    return pre if pre and wer_l(pre, heard, (), lang) <= 0.15 else (heard or "").strip()
-
-
-def wer_l(ref, hyp, lex=(), lang="en"):
-    """WER on words (English) or characters (Chinese: CER)."""
-    if lang != "zh":
-        return wer(ref, hyp, lex)
-    r, h = units(ref, "zh"), units(hyp, "zh")
-    prev = list(range(len(h) + 1))
-    for i, rw in enumerate(r, 1):
-        cur = [i] + [0] * len(h)
-        for j, hw in enumerate(h, 1):
-            cur[j] = min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (rw != hw))
-        prev = cur
-    return round(prev[-1] / max(1, len(r)), 3)
+    return pre if pre and wer(pre, heard, (), lang) <= 0.15 else (heard or "").strip()
 
 
 def trim_reference(src, script, lang="en", job=None):

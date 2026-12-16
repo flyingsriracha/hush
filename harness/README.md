@@ -47,7 +47,7 @@ Pauses are filled with room tone. Golden tests: `scripts/check_phase2.py`.
   normalization is a per-project toggle (applied when generating, the text stays as written).
 - **Quality warnings** per take: clipping, very quiet stretches, long silences, loud/quiet imbalance, with times.
 
-New endpoints: `/api/markup`, `/api/clean`, `/api/normalize`, `/api/estimate`, `/api/projects/{id}/plan`,
+New endpoints: `/api/markup`, `/api/clean`, `/api/normalize`, `/api/projects/{id}/plan`,
 `/fit`, `/loudness`, `/preview`, `/video` (POST/GET/DELETE), `/bed` (POST/DELETE), `/export.m4a|srt|vtt|mp4`,
 `/api/quality`, `/api/shorten`, `/api/prefs`.
 
@@ -73,7 +73,7 @@ Qwen3 has no speed parameter: pace comes from punctuation (`...`, commas) and, i
 
 Qwen3 worker: `../Qwen3TTS/run_worker.sh` — `GET /health`, `POST /load|/unload {model: design|clone}`, `POST /design`,
 `POST /clone`, `POST /transcribe` (mlx-whisper large-v3-turbo). Long text is not chunked: a 227-word (~72 s) passage
-came back complete (whisper transcript matched). Set `QWEN3_CHUNK_CHARS=250` to split on sentences if that ever degrades.
+came back complete (whisper transcript matched).
 
 DramaBox repo patch (minimal, marked `# steps:` in `../DreamBox/repo/src/inference_server.py`): `generate(steps=30)`.
 
@@ -88,8 +88,6 @@ DramaBox ≈ 35 GB (Gemma included), Gemma alone ≈ 24 GB, Qwen3 ≈ 4.5 GB per
   emotion-specific directions replaces it if the check fails or there are < 2 quoted parts. Qwen3 → delivery description
   (Describe mode). OmniVoice → non-verbal tags.
 - **Direct all** (Studio toolbar): engine + emotion + prompt per clip; review, untick, apply.
-- **Draft profile** (Create Voice): loose idea → name, Qwen3 description, DramaBox description, reference script,
-  preview line, tags.
 - **Tune with AI** (inspector): feedback + automatic analysis of the take (duration, words/min, pauses from an energy
   scan, median pitch, whisper transcript + WER) → validated parameter diff (unknown params rejected, values clamped),
   optional revised prompt/description/punctuation-only text → "Apply & regenerate" makes a new take (A/B stays).
@@ -142,8 +140,7 @@ number normalisation applies to English lines only. Language is added to the fin
   word, pitch quarters and slopes, loudness contour) against the take, never cloned. Suggestions become inline
   markup (one click, undoable) and a director note for Tune with AI.
 - Plans over 60 s offer a faster draft (DramaBox 16 steps, OmniVoice 16 steps), never applied silently. Draft
-  takes are marked and stay stale. Pace per voice + engine + language once a voice has 5 takes:
-  `GET /api/pace/eval` reports in-sample vs held-out error.
+  takes are marked and stay stale. Pace per voice + engine + language once a voice has 5 takes.
 
 ## Lexicon import / export
 `GET /api/lexicon/export?fmt=pls|csv`; `POST /api/lexicon/import {format, content, apply}` previews add / update /

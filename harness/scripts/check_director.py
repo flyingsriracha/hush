@@ -1,8 +1,12 @@
 """Self-check for the deterministic parts of the AI director (no models needed): run with .venv/bin/python."""
+import os
 import sys
+import tempfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+T0 = Path(tempfile.mkdtemp())  # before `import server`: importing it opens (and migrates) the data dir
+os.environ["HUSH_DATA_DIR"], os.environ["HUSH_OUTPUTS_DIR"] = str(T0 / "data"), str(T0 / "outputs")
 import server as S  # noqa: E402
 
 t = "I didn't think I'd ever go back. But that morning, the light was so soft. And honestly? I just smiled."
